@@ -95,106 +95,121 @@ LONG verifyEmbeddedOffline(const std::wstring &filePath)
     wtd.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE;
 
     GUID policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-    LONG status = WinVerifyTrust(nullptr, &policy, &wtd);
+    LONG status = WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &policy, &wtd);
 
     wtd.dwStateAction = WTD_STATEACTION_CLOSE;
-    WinVerifyTrust(nullptr, &policy, &wtd);
+    WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &policy, &wtd);
     return status;
 }
 
-bool verifyCatalogOffline(const std::wstring &filePath, SignatureInfo &info)
+bool verifyCatalogWithAlg(const std::wstring &filePath, HANDLE hFile, const wchar_t *alg,
+        SignatureInfo &info)
 {
+    GUID driverAction = DRIVER_ACTION_VERIFY;
     HCATADMIN hCatAdmin = nullptr;
-    if (!CryptCATAdminAcquireContext2(&hCatAdmin, nullptr, BCRYPT_SHA256_ALGORITHM, nullptr, 0)) {
-        if (!CryptCATAdminAcquireContext(&hCatAdmin, nullptr, 0)) {
-            return false;
-        }
-    }
-
-    // Note: keep hFile open during WinVerifyTrust so WINTRUST_CATALOG_INFO can pass hMemberFile
-    HANDLE hFile = CreateFileW(filePath.c_str(), GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (hFile == INVALID_HANDLE_VALUE) {
-        CryptCATAdminReleaseContext(hCatAdmin, 0);
+    if (!CryptCATAdminAcquireContext2(&hCatAdmin, &driverAction, alg, nullptr, 0)) {
         return false;
     }
 
     DWORD hashSize = 0;
     CryptCATAdminCalcHashFromFileHandle2(hCatAdmin, hFile, &hashSize, nullptr, 0);
     if (hashSize == 0) {
-        CloseHandle(hFile);
         CryptCATAdminReleaseContext(hCatAdmin, 0);
         return false;
     }
+
     std::vector<BYTE> hash(hashSize);
     if (!CryptCATAdminCalcHashFromFileHandle2(hCatAdmin, hFile, &hashSize, hash.data(), 0)) {
-        CloseHandle(hFile);
         CryptCATAdminReleaseContext(hCatAdmin, 0);
         return false;
     }
 
-    HCATINFO hCatInfo = CryptCATAdminEnumCatalogFromHash(hCatAdmin, hash.data(), hashSize, 0, nullptr);
-    if (!hCatInfo) {
-        CloseHandle(hFile);
-        CryptCATAdminReleaseContext(hCatAdmin, 0);
-        return false;
+    std::wstring memberTag;
+    memberTag.reserve(hashSize * 2);
+    static constexpr wchar_t kHex[] = L"0123456789ABCDEF";
+    for (DWORD i = 0; i < hashSize; ++i) {
+        memberTag.push_back(kHex[(hash[i] >> 4) & 0x0F]);
+        memberTag.push_back(kHex[hash[i] & 0x0F]);
     }
 
-    CATALOG_INFO catInfo {};
-    catInfo.cbStruct = sizeof(catInfo);
+    HCATINFO hCatInfo = CryptCATAdminEnumCatalogFromHash(
+            hCatAdmin, hash.data(), hashSize, 0, nullptr);
+
     bool valid = false;
-    if (CryptCATCatalogInfoFromContext(hCatInfo, &catInfo, 0)) {
-        std::wstring memberTag;
-        memberTag.reserve(hashSize * 2);
-        static constexpr wchar_t kHex[] = L"0123456789ABCDEF";
-        for (DWORD i = 0; i < hashSize; ++i) {
-            memberTag.push_back(kHex[(hash[i] >> 4) & 0x0F]);
-            memberTag.push_back(kHex[hash[i] & 0x0F]);
+    LONG lastErr = 0;
+    while (hCatInfo && !valid) {
+        CATALOG_INFO catInfo {};
+        catInfo.cbStruct = sizeof(catInfo);
+        if (CryptCATCatalogInfoFromContext(hCatInfo, &catInfo, 0)) {
+            WINTRUST_CATALOG_INFO wtci {};
+            wtci.cbStruct = sizeof(wtci);
+            wtci.pcwszCatalogFilePath = catInfo.wszCatalogFile;
+            wtci.pcwszMemberFilePath = filePath.c_str();
+            wtci.pcwszMemberTag = memberTag.c_str();
+            wtci.pbCalculatedFileHash = hash.data();
+            wtci.cbCalculatedFileHash = hashSize;
+            wtci.hCatAdmin = hCatAdmin;
+
+            WINTRUST_DATA wtd {};
+            wtd.cbStruct = sizeof(wtd);
+            wtd.dwUIChoice = WTD_UI_NONE;
+            wtd.fdwRevocationChecks = WTD_REVOKE_NONE;
+            wtd.dwUnionChoice = WTD_CHOICE_CATALOG;
+            wtd.pCatalog = &wtci;
+            wtd.dwStateAction = WTD_STATEACTION_VERIFY;
+            wtd.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE;
+
+            GUID policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+            LONG st = WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &policy, &wtd);
+            wtd.dwStateAction = WTD_STATEACTION_CLOSE;
+            WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &policy, &wtd);
+
+            info.isSigned = true;
+            info.isCatalogSigned = true;
+            lastErr = st;
+            if (st == ERROR_SUCCESS) {
+                info.isValid = true;
+                info.statusText = "Valid (Catalog)";
+                extractEmbeddedSigner(catInfo.wszCatalogFile, info.signerName, info.thumbprint);
+                valid = true;
+                break;
+            }
+            if (info.signerName.empty()) {
+                extractEmbeddedSigner(catInfo.wszCatalogFile, info.signerName, info.thumbprint);
+            }
         }
 
-        WINTRUST_CATALOG_INFO wtci {};
-        wtci.cbStruct = sizeof(wtci);
-        wtci.pcwszCatalogFilePath = catInfo.wszCatalogFile;
-        wtci.pcwszMemberFilePath = filePath.c_str();
-        wtci.pcwszMemberTag = memberTag.c_str();
-        wtci.hMemberFile = hFile;
-        wtci.pbCalculatedFileHash = hash.data();
-        wtci.cbCalculatedFileHash = hashSize;
-        wtci.hCatAdmin = hCatAdmin;
-
-        WINTRUST_DATA wtd {};
-        wtd.cbStruct = sizeof(wtd);
-        wtd.dwUIChoice = WTD_UI_NONE;
-        wtd.fdwRevocationChecks = WTD_REVOKE_NONE;
-        wtd.dwUnionChoice = WTD_CHOICE_CATALOG;
-        wtd.pCatalog = &wtci;
-        wtd.dwStateAction = WTD_STATEACTION_VERIFY;
-        wtd.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE
-                | WTD_LIFETIME_SIGNING_FLAG;
-
-        GUID policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-        LONG st = WinVerifyTrust(nullptr, &policy, &wtd);
-        wtd.dwStateAction = WTD_STATEACTION_CLOSE;
-        WinVerifyTrust(nullptr, &policy, &wtd);
-
-        info.isSigned = true;
-        info.isCatalogSigned = true;
-        extractEmbeddedSigner(catInfo.wszCatalogFile, info.signerName, info.thumbprint);
-        if (st == ERROR_SUCCESS) {
-            info.isValid = true;
-            info.statusText = "Valid (Catalog)";
-            valid = true;
-        } else {
-            char hexBuf[32];
-            std::snprintf(hexBuf, sizeof(hexBuf), "0x%08lX", static_cast<unsigned long>(st));
-            info.isValid = false;
-            info.statusText = std::string("Invalid (Catalog ") + hexBuf + ")";
-        }
+        HCATINFO prev = hCatInfo;
+        hCatInfo = CryptCATAdminEnumCatalogFromHash(hCatAdmin, hash.data(), hashSize, 0, &prev);
     }
 
-    CloseHandle(hFile);
-    CryptCATAdminReleaseCatalogContext(hCatAdmin, hCatInfo, 0);
+    if (!valid && info.isCatalogSigned) {
+        char hexBuf[32];
+        std::snprintf(hexBuf, sizeof(hexBuf), "0x%08lX", static_cast<unsigned long>(lastErr));
+        info.statusText = std::string("Invalid (Catalog ") + hexBuf + ")";
+    }
+
+    if (hCatInfo) {
+        CryptCATAdminReleaseCatalogContext(hCatAdmin, hCatInfo, 0);
+    }
     CryptCATAdminReleaseContext(hCatAdmin, 0);
+    return valid;
+}
+
+bool verifyCatalogOffline(const std::wstring &filePath, SignatureInfo &info)
+{
+    HANDLE hFile = CreateFileW(filePath.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    bool valid = verifyCatalogWithAlg(filePath, hFile, BCRYPT_SHA256_ALGORITHM, info);
+    if (!valid) {
+        valid = verifyCatalogWithAlg(filePath, hFile, BCRYPT_SHA1_ALGORITHM, info);
+    }
+    CloseHandle(hFile);
     return valid;
 }
 
@@ -218,17 +233,19 @@ SignatureInfo inspectCodeSignature(const std::wstring &filePath)
     }
 
     if (embeddedStatus == TRUST_E_NOSIGNATURE || embeddedStatus == TRUST_E_SUBJECT_FORM_UNKNOWN) {
-        // Fallback to Windows system catalog verification (covers most inbox OS binaries)
+        // Fallback to Windows system catalog verification (SHA-256 -> SHA-1 across all matching catalogs)
         if (verifyCatalogOffline(filePath, info)) {
             return info;
         }
-        info.isSigned = false;
-        info.isValid = false;
-        info.statusText = "Unsigned";
+        if (!info.isCatalogSigned) {
+            info.isSigned = false;
+            info.isValid = false;
+            info.statusText = "Unsigned";
+        }
         return info;
     }
 
-    // Embedded signature exists but failed chain/trust check — still extract signer for PUP blacklist matching!
+    // Embedded signature exists but failed chain/trust check — still extract signer for PUP blacklist matching
     info.isSigned = true;
     info.isValid = false;
     extractEmbeddedSigner(filePath, info.signerName, info.thumbprint);
