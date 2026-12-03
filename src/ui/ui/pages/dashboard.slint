@@ -1,0 +1,367 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, Card, PillBadge, SoftButton, ToggleSwitch, VectorIcon } from "../theme.slint";
+import { I18n } from "../i18n.slint";
+import { GuardEventItem } from "../types.slint";
+
+component MetricCard inherits Card {
+    in property <string> label;
+    in property <string> value;
+    in property <string> sub;
+    in property <color> accent-color: Theme.accent;
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 6px;
+        Text {
+            text: root.label;
+            color: Theme.text-secondary;
+            font-size: Theme.text-caption;
+            font-weight: 600;
+        }
+        Text {
+            text: root.value;
+            color: root.accent-color;
+            font-size: 24px;
+            font-weight: 700;
+        }
+        Text {
+            text: root.sub;
+            color: Theme.text-muted;
+            font-size: Theme.text-micro;
+            overflow: elide;
+        }
+    }
+}
+
+export component DashboardPage inherits Rectangle {
+    in property <bool> connected: false;
+    in property <bool> protection-enabled: true;
+    in property <bool> fs-monitor-enabled: true;
+    in property <bool> proc-monitor-enabled: true;
+    in property <int> paused-minutes-left: 0;
+    in property <bool> scan-running: false;
+    in property <int> pup-rules-count: 0;
+    in property <int> trusted-signers-count: 0;
+    in property <int> quarantine-count: 0;
+    in property <int> allowlist-count: 0;
+    in property <int> last-scan-hits: 0;
+    in property <string> rules-updated-at: "";
+    in property <[GuardEventItem]> recent-events: [];
+
+    callback start-quick-scan();
+    callback toggle-protection(bool);
+    callback toggle-fs-monitor(bool);
+    callback toggle-proc-monitor(bool);
+    callback pause-15m();
+    callback open-page(int);
+
+    sv := ScrollView {
+        content-width: self.visible-width;
+
+        VerticalLayout {
+            width: sv.visible-width;
+            padding-left: Theme.page-pad-x;
+            padding-right: Theme.page-pad-x;
+            padding-top: Theme.page-pad-y;
+            padding-bottom: Theme.page-pad-y;
+            spacing: Theme.section-gap;
+            alignment: start;
+
+            // Hero Protection Status Card
+            Card {
+                border-color: !root.connected ? Theme.border
+                    : root.protection-enabled ? Theme.success : Theme.warning;
+
+                HorizontalLayout {
+                    padding: 20px;
+                    spacing: 18px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 16px;
+                        horizontal-stretch: 1;
+
+                        Rectangle {
+                            width: 54px;
+                            height: 54px;
+                            border-radius: 14px;
+                            background: !root.connected ? Theme.bg-elevated
+                                : root.protection-enabled ? Theme.success-soft : Theme.warning-soft;
+                            VectorIcon {
+                                x: 15px;
+                                y: 15px;
+                                name: "shield";
+                                icon-size: 24px;
+                                icon-color: !root.connected ? Theme.text-muted
+                                    : root.protection-enabled ? Theme.success : Theme.warning;
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 5px;
+                            alignment: center;
+                            horizontal-stretch: 1;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                Text {
+                                    text: !root.connected
+                                        ? (I18n.zh ? "后台守护引擎未连接" : "Background Guard Disconnected")
+                                        : root.protection-enabled
+                                        ? (I18n.zh ? "PUP 实时防护与系统保护已就绪" : "Real-time PUP Protection Active")
+                                        : (I18n.zh ? "实时防护已暂停" : "Real-time Protection Paused");
+                                    color: Theme.text-primary;
+                                    font-size: 17px;
+                                    font-weight: 700;
+                                }
+                                if root.paused-minutes-left > 0 : PillBadge {
+                                    text: I18n.zh
+                                        ? ("剩余 " + root.paused-minutes-left + " 分钟")
+                                        : (root.paused-minutes-left + "m left");
+                                    fg: Theme.warning;
+                                    bg: Theme.warning-soft;
+                                }
+                            }
+
+                            Text {
+                                text: I18n.zh
+                                    ? "纯用户态 · 零驱动 · 基于数字签名信誉与外置规则库拦截流氓软件、计划任务复活及快捷方式劫持"
+                                    : "Pure user-mode · Zero kernel driver · Blocks adware, respawn tasks & browser hijackers via signer reputation & external rules";
+                                color: Theme.text-secondary;
+                                font-size: Theme.text-body;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+
+                        Rectangle {
+                            y: (parent.height - 34px) / 2;
+                            height: 34px;
+                            SoftButton {
+                                text: root.scan-running
+                                    ? (I18n.zh ? "正在扫描..." : "Scanning...")
+                                    : (I18n.zh ? "立即快速 PUP 体检" : "Quick PUP Scan");
+                                icon-name: "search";
+                                primary: true;
+                                enabled: root.connected && !root.scan-running;
+                                clicked => { root.start-quick-scan(); }
+                            }
+                        }
+                        if root.connected && root.protection-enabled : Rectangle {
+                            y: (parent.height - 34px) / 2;
+                            height: 34px;
+                            SoftButton {
+                                text: I18n.zh ? "暂停 15 分钟" : "Pause 15m";
+                                icon-name: "pause";
+                                clicked => { root.pause-15m(); }
+                            }
+                        }
+                        if root.connected && !root.protection-enabled : Rectangle {
+                            y: (parent.height - 34px) / 2;
+                            height: 34px;
+                            SoftButton {
+                                text: I18n.zh ? "恢复防护" : "Resume";
+                                icon-name: "play";
+                                success: true;
+                                clicked => { root.toggle-protection(true); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Metrics Grid
+            HorizontalLayout {
+                spacing: 12px;
+                MetricCard {
+                    horizontal-stretch: 1;
+                    label: I18n.zh ? "已加载 PUP 规则" : "Active PUP Rules";
+                    value: root.pup-rules-count;
+                    sub: (I18n.zh ? "规则版本: " : "Updated: ") + (root.rules-updated-at != "" ? root.rules-updated-at : "-");
+                    accent-color: Theme.accent;
+                }
+                MetricCard {
+                    horizontal-stretch: 1;
+                    label: I18n.zh ? "信任签名发行商" : "Trusted Signers";
+                    value: root.trusted-signers-count;
+                    sub: I18n.zh ? "离线 Authenticode 白名单降噪" : "Offline Authenticode bypass";
+                    accent-color: Theme.success;
+                }
+                MetricCard {
+                    horizontal-stretch: 1;
+                    label: I18n.zh ? "隔离区项目" : "Quarantined";
+                    value: root.quarantine-count;
+                    sub: I18n.zh ? "支持一键无损还原" : "Reversible vault entries";
+                    accent-color: root.quarantine-count > 0 ? Theme.warning : Theme.text-primary;
+                }
+                MetricCard {
+                    horizontal-stretch: 1;
+                    label: I18n.zh ? "最近扫描检出" : "Last Scan Hits";
+                    value: root.last-scan-hits;
+                    sub: (I18n.zh ? "白名单例外: " : "Allowlist: ") + root.allowlist-count;
+                    accent-color: root.last-scan-hits > 0 ? Theme.danger : Theme.success;
+                }
+            }
+
+            // Quick Guard Toggles Card
+            Card {
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+
+                    Text {
+                        text: I18n.zh ? "常驻守护模块" : "Resident Guard Modules";
+                        color: Theme.text-primary;
+                        font-size: Theme.text-h2;
+                        font-weight: 700;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 16px;
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            border-radius: 8px;
+                            background: Theme.bg-elevated;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+                                alignment: space-between;
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    horizontal-stretch: 1;
+                                    Text {
+                                        text: I18n.zh ? "下载与落地文件监控" : "Download & Drop File Monitor";
+                                        color: Theme.text-primary;
+                                        font-size: Theme.text-h3;
+                                        font-weight: 600;
+                                    }
+                                    Text {
+                                        text: I18n.zh ? "实时检测 Downloads / Desktop / Temp 新落地安装包与快捷方式" : "Watches Downloads / Desktop / Temp for PUP installers & .lnk hijacks";
+                                        color: Theme.text-secondary;
+                                        font-size: Theme.text-caption;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                ToggleSwitch {
+                                    checked: root.fs-monitor-enabled;
+                                    enabled: root.connected;
+                                    toggled(v) => { root.toggle-fs-monitor(v); }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            border-radius: 8px;
+                            background: Theme.bg-elevated;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+                                alignment: space-between;
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    horizontal-stretch: 1;
+                                    Text {
+                                        text: I18n.zh ? "新进程启动守护" : "Process Launch Guard";
+                                        color: Theme.text-primary;
+                                        font-size: Theme.text-h3;
+                                        font-weight: 600;
+                                    }
+                                    Text {
+                                        text: I18n.zh ? "校验新进程签名与规则，命中 PUP 时挂起并交由用户决策" : "Verifies newly launched processes; suspends matched PUPs for review";
+                                        color: Theme.text-secondary;
+                                        font-size: Theme.text-caption;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                ToggleSwitch {
+                                    checked: root.proc-monitor-enabled;
+                                    enabled: root.connected;
+                                    toggled(v) => { root.toggle-proc-monitor(v); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Recent Events Card
+            Card {
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 10px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Text {
+                            text: I18n.zh ? "最近实时防护记录" : "Recent Real-time Events";
+                            color: Theme.text-primary;
+                            font-size: Theme.text-h2;
+                            font-weight: 700;
+                        }
+                        SoftButton {
+                            compact: true;
+                            ghost: true;
+                            text: I18n.zh ? "查看全部 →" : "View All →";
+                            clicked => { root.open-page(2); }
+                        }
+                    }
+
+                    if root.recent-events.length == 0 : Text {
+                        text: I18n.zh ? "暂无实时拦截记录，系统当前干净。" : "No real-time alerts recorded yet.";
+                        color: Theme.text-muted;
+                        font-size: Theme.text-body;
+                    }
+
+                    for ev in root.recent-events : Rectangle {
+                        height: 44px;
+                        border-radius: 7px;
+                        background: Theme.bg-elevated;
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            spacing: 10px;
+                            Text {
+                                width: 132px;
+                                text: ev.timestamp;
+                                color: Theme.text-muted;
+                                font-family: Theme.font-mono;
+                                font-size: Theme.text-caption;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: ev.display-name + " — " + ev.evidence;
+                                color: Theme.text-primary;
+                                font-size: Theme.text-body;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Rectangle {
+                                y: (parent.height - 22px) / 2;
+                                height: 22px;
+                                PillBadge {
+                                    text: ev.action-taken;
+                                    fg: ev.action-taken == "quarantined" ? Theme.success
+                                        : ev.action-taken == "pending" ? Theme.danger : Theme.accent;
+                                    bg: ev.action-taken == "quarantined" ? Theme.success-soft
+                                        : ev.action-taken == "pending" ? Theme.danger-soft : Theme.accent-soft;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

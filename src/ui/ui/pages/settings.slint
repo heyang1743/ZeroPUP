@@ -1,0 +1,268 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, Card, PillBadge, SoftButton, ToggleSwitch } from "../theme.slint";
+import { I18n } from "../i18n.slint";
+import { EngineRowItem } from "../types.slint";
+
+export component SettingsPage inherits Rectangle {
+    in property <bool> connected: false;
+    in property <bool> service-mode: false;
+    in property <bool> service-installed: false;
+    in property <bool> service-running: false;
+    in property <string> app-version: "2.0.0";
+    in property <string> rules-dir: "";
+    in property <string> rules-updated-at: "";
+    in property <int> pup-rules-count: 0;
+    in property <int> trusted-signers-count: 0;
+    in property <[EngineRowItem]> engines: [];
+
+    callback reload-rules();
+    callback open-rules-folder();
+    callback open-data-folder();
+    callback toggle-engine(string, bool);
+    callback start-portable-guard();
+    callback install-service();
+    callback uninstall-service();
+    callback start-service();
+    callback stop-service();
+    callback theme-changed(bool);
+    callback language-changed(bool);
+
+    sv := ScrollView {
+        content-width: self.visible-width;
+
+        VerticalLayout {
+            width: sv.visible-width;
+            padding-left: Theme.page-pad-x;
+            padding-right: Theme.page-pad-x;
+            padding-top: Theme.page-pad-y;
+            padding-bottom: Theme.page-pad-y;
+            spacing: Theme.section-gap;
+            alignment: start;
+
+            // External Rules Card
+            Card {
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        VerticalLayout {
+                            spacing: 3px;
+                            Text {
+                                text: I18n.zh ? "外置 JSON 规则库（免重编译热更新）" : "External JSON Rulebase (Hot-Reloadable)";
+                                color: Theme.text-primary;
+                                font-size: Theme.text-h2;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: root.rules-dir;
+                                color: Theme.text-muted;
+                                font-family: Theme.font-mono;
+                                font-size: Theme.text-caption;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            SoftButton {
+                                compact: true;
+                                icon-name: "folder";
+                                text: I18n.zh ? "打开规则目录" : "Open Rules";
+                                clicked => { root.open-rules-folder(); }
+                            }
+                            SoftButton {
+                                compact: true;
+                                primary: true;
+                                enabled: root.connected;
+                                text: I18n.zh ? "热重载规则" : "Reload Rules";
+                                clicked => { root.reload-rules(); }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        PillBadge {
+                            text: (I18n.zh ? "PUP 规则: " : "PUP Rules: ") + root.pup-rules-count;
+                            fg: Theme.accent;
+                            bg: Theme.accent-soft;
+                        }
+                        PillBadge {
+                            text: (I18n.zh ? "信任签名商: " : "Trusted Signers: ") + root.trusted-signers-count;
+                            fg: Theme.success;
+                            bg: Theme.success-soft;
+                        }
+                        PillBadge {
+                            text: (I18n.zh ? "规则日期: " : "Updated: ") + root.rules-updated-at;
+                            fg: Theme.text-secondary;
+                            bg: Theme.bg-elevated;
+                        }
+                    }
+                }
+            }
+
+            // Pluggable Detection Engines Card (PUP + Future AV Slots)
+            Card {
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 10px;
+
+                    Text {
+                        text: I18n.zh ? "可插拔检测引擎与未来杀毒扩展槽" : "Pluggable Detection Engines & AV Extension Slots";
+                        color: Theme.text-primary;
+                        font-size: Theme.text-h2;
+                        font-weight: 700;
+                    }
+
+                    for eng in root.engines : Rectangle {
+                        min-height: 54px;
+                        border-radius: 8px;
+                        background: Theme.bg-elevated;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        HorizontalLayout {
+                            padding: 12px;
+                            spacing: 12px;
+                            alignment: space-between;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+                                    Text {
+                                        text: eng.name;
+                                        color: Theme.text-primary;
+                                        font-size: Theme.text-h3;
+                                        font-weight: 600;
+                                    }
+                                    if eng.future-slot : PillBadge {
+                                        text: I18n.zh ? "Phase 3 扩展槽" : "Phase 3 Slot";
+                                        fg: Theme.upload-color;
+                                        bg: Theme.upload-soft;
+                                    }
+                                }
+                                Text {
+                                    text: eng.description;
+                                    color: Theme.text-secondary;
+                                    font-size: Theme.text-caption;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            ToggleSwitch {
+                                checked: eng.enabled;
+                                enabled: root.connected && !eng.future-slot;
+                                toggled(v) => { root.toggle-engine(eng.id, v); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Daemon / Service Management Card
+            Card {
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        VerticalLayout {
+                            spacing: 3px;
+                            Text {
+                                text: I18n.zh ? "后台守护与系统服务" : "Background Daemon & Windows Service";
+                                color: Theme.text-primary;
+                                font-size: Theme.text-h2;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: root.service-mode
+                                    ? (I18n.zh ? "当前运行于 Windows 系统服务模式（ZeroPUPGuardSvc）" : "Running as Windows Service (ZeroPUPGuardSvc)")
+                                    : (I18n.zh ? "当前运行于零残留绿色便携模式" : "Running in zero-residue Portable Mode");
+                                color: Theme.text-secondary;
+                                font-size: Theme.text-caption;
+                            }
+                        }
+                        SoftButton {
+                            compact: true;
+                            icon-name: "folder";
+                            text: I18n.zh ? "打开数据目录" : "Data Folder";
+                            clicked => { root.open-data-folder(); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        if !root.connected : SoftButton {
+                            primary: true;
+                            text: I18n.btn-start-portable;
+                            clicked => { root.start-portable-guard(); }
+                        }
+                        if !root.service-installed : SoftButton {
+                            text: I18n.btn-install-service;
+                            clicked => { root.install-service(); }
+                        }
+                        if root.service-installed && !root.service-running : SoftButton {
+                            primary: true;
+                            text: I18n.btn-start-service;
+                            clicked => { root.start-service(); }
+                        }
+                        if root.service-installed && root.service-running : SoftButton {
+                            text: I18n.zh ? "停止系统服务" : "Stop Service";
+                            clicked => { root.stop-service(); }
+                        }
+                        if root.service-installed : SoftButton {
+                            danger: true;
+                            text: I18n.zh ? "卸载系统服务" : "Uninstall Service";
+                            clicked => { root.uninstall-service(); }
+                        }
+                    }
+                }
+            }
+
+            // Appearance & Language Card
+            Card {
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+                    Text {
+                        text: I18n.zh ? "界面与外观" : "Appearance & Language";
+                        color: Theme.text-primary;
+                        font-size: Theme.text-h2;
+                        font-weight: 700;
+                    }
+                    HorizontalLayout {
+                        spacing: 24px;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text { text: I18n.zh ? "深色主题" : "Dark Theme"; color: Theme.text-primary; font-size: Theme.text-body; vertical-alignment: center; }
+                            ToggleSwitch {
+                                checked: Theme.dark-mode;
+                                toggled(v) => {
+                                    Theme.dark-mode = v;
+                                    root.theme-changed(v);
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text { text: "简体中文 / English"; color: Theme.text-primary; font-size: Theme.text-body; vertical-alignment: center; }
+                            ToggleSwitch {
+                                checked: I18n.zh;
+                                toggled(v) => {
+                                    I18n.zh = v;
+                                    root.language-changed(v);
+                                }
+                            }
+                        }
+                    }
+                    Text {
+                        text: "ZeroPUP v" + root.app-version + " · MIT License · Pure C++20 + Native Slint UI";
+                        color: Theme.text-muted;
+                        font-size: Theme.text-caption;
+                    }
+                }
+            }
+        }
+    }
+}

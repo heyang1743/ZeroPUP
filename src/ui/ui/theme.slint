@@ -1,0 +1,516 @@
+export global Theme {
+    in-out property <bool> dark-mode: true;
+    in-out property <bool> reduced-motion: false;
+
+    // Motion tokens
+    out property <duration> anim-fast: reduced-motion ? 0ms : 130ms;
+    out property <duration> anim-normal: reduced-motion ? 0ms : 185ms;
+    out property <duration> anim-slow: reduced-motion ? 0ms : 260ms;
+
+    // Typography families
+    out property <string> font-sans: "Microsoft YaHei UI";
+    out property <string> font-mono: "Consolas";
+
+    // Harmonious 4pt / Golden-Ratio Spacing Scale
+    out property <length> space-xs: 4px;
+    out property <length> space-sm: 8px;
+    out property <length> space-md: 12px;
+    out property <length> space-lg: 16px;
+    out property <length> space-xl: 20px;
+    out property <length> space-2xl: 24px;
+
+    // Layout & Geometry Tokens
+    out property <length> page-pad-x: 24px;
+    out property <length> page-pad-y: 20px;
+    out property <length> section-gap: 16px;
+    out property <length> card-pad: 16px;
+    out property <length> card-radius: 12px;
+    out property <length> control-radius: 8px;
+    out property <length> titlebar-h: 40px;
+    out property <length> reading-max-w: 840px;
+
+    // Type Scale
+    out property <length> text-h1: 20px;
+    out property <length> text-h2: 15px;
+    out property <length> text-h3: 13px;
+    out property <length> text-body: 12px;
+    out property <length> text-caption: 11px;
+    out property <length> text-micro: 10px;
+
+    // Refined Surface Elevation Hierarchy (Linear / macOS inspired)
+    out property <color> bg-canvas: dark-mode ? #090f1c : #f1f5f9;
+    out property <color> bg-sidebar: dark-mode ? #0d1526 : #ffffff;
+    out property <color> bg-surface: dark-mode ? #121c2e : #ffffff;
+    out property <color> bg-elevated: dark-mode ? #18253d : #f8fafc;
+    out property <color> bg-hover: dark-mode ? #20314f : #e6edf5;
+    out property <color> bg-pressed: dark-mode ? #152136 : #cbd5e1;
+    out property <color> bg-input: dark-mode ? #0b1322 : #f8fafc;
+    out property <color> bg-table-header: dark-mode ? #0f182a : #f8fafc;
+
+    out property <color> border: dark-mode ? #1e2d45 : #dfe7f1;
+    out property <color> border-subtle: dark-mode ? #172338 : #e8eef6;
+    out property <color> border-strong: dark-mode ? #2f4566 : #c2cfe0;
+
+    out property <color> text-primary: dark-mode ? #f8fafc : #0f172a;
+    out property <color> text-secondary: dark-mode ? #9fb0c8 : #475569;
+    out property <color> text-muted: dark-mode ? #6b7d99 : #64748b;
+
+    out property <color> accent: #0ea5e9;
+    out property <color> accent-hover: #38bdf8;
+    out property <color> accent-pressed: #0284c7;
+    out property <color> accent-soft: dark-mode ? #0d324a : #e0f2fe;
+
+    out property <color> success: #22c55e;
+    out property <color> success-hover: #4ade80;
+    out property <color> success-pressed: #16a34a;
+    out property <color> success-soft: dark-mode ? #103324 : #dcfce7;
+
+    out property <color> danger: #ef4444;
+    out property <color> danger-hover: #f87171;
+    out property <color> danger-pressed: #dc2626;
+    out property <color> danger-soft: dark-mode ? #3b1720 : #fee2e2;
+
+    out property <color> warning: #f59e0b;
+    out property <color> warning-soft: dark-mode ? #3a2a12 : #fef3c7;
+
+    out property <color> upload-color: #a78bfa;
+    out property <color> upload-soft: dark-mode ? #261e45 : #ede9fe;
+}
+
+export component VectorIcon inherits Rectangle {
+    in property <string> name: "shield";
+    in property <color> icon-color: Theme.text-secondary;
+    in property <length> icon-size: 16px;
+
+    width: icon-size;
+    height: icon-size;
+
+    Path {
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: 1.9px;
+        commands: root.name == "dashboard" ? "M 3 3 L 10 3 L 10 11 L 3 11 Z M 14 3 L 21 3 L 21 8 L 14 8 Z M 14 12 L 21 12 L 21 21 L 14 21 Z M 3 15 L 10 15 L 10 21 L 3 21 Z"
+            : root.name == "programs" ? "M 4 5 L 20 5 L 20 19 L 4 19 Z M 4 9 L 20 9 M 8 13 L 12 13 M 8 16 L 16 16"
+            : root.name == "activity" ? "M 3 12 L 7 12 L 10 5 L 14 19 L 17 12 L 21 12"
+            : root.name == "history" ? "M 4 6 L 20 6 M 4 12 L 20 12 M 4 18 L 14 18 M 18 15 L 18 20 M 16 18 L 20 18"
+            : root.name == "web" ? "M 12 3 C 17 3 21 7 21 12 C 21 17 17 21 12 21 C 7 21 3 17 3 12 C 3 7 7 3 12 3 Z M 3 12 L 21 12 M 12 3 C 14.5 6 15.5 9 15.5 12 C 15.5 15 14.5 18 12 21 C 9.5 18 8.5 15 8.5 12 C 8.5 9 9.5 6 12 3"
+            : root.name == "settings" ? "M 12 8 C 14.2 8 16 9.8 16 12 C 16 14.2 14.2 16 12 16 C 9.8 16 8 14.2 8 12 C 8 9.8 9.8 8 12 8 Z M 12 3 L 12 5 M 12 19 L 12 21 M 3 12 L 5 12 M 19 12 L 21 12 M 5.6 5.6 L 7.1 7.1 M 16.9 16.9 L 18.4 18.4 M 18.4 5.6 L 16.9 7.1 M 7.1 16.9 L 5.6 18.4"
+            : root.name == "search" ? "M 10.5 4 C 14.1 4 17 6.9 17 10.5 C 17 14.1 14.1 17 10.5 17 C 6.9 17 4 14.1 4 10.5 C 4 6.9 6.9 4 10.5 4 Z M 15.5 15.5 L 20.5 20.5"
+            : root.name == "close" ? "M 6 6 L 18 18 M 18 6 L 6 18"
+            : root.name == "menu" ? "M 4 7 L 20 7 M 4 12 L 20 12 M 4 17 L 20 17"
+            : root.name == "pause" ? "M 8 5 L 8 19 M 16 5 L 16 19"
+            : root.name == "play" ? "M 7 5 L 19 12 L 7 19 Z"
+            : root.name == "lock" ? "M 6 11 L 18 11 L 18 20 L 6 20 Z M 8 11 L 8 8 C 8 5.8 9.8 4 12 4 C 14.2 4 16 5.8 16 8 L 16 11"
+            : root.name == "copy" ? "M 9 9 L 19 9 L 19 19 L 9 19 Z M 5 15 L 5 5 L 15 5"
+            : root.name == "download" ? "M 12 4 L 12 15 M 7 10 L 12 15 L 17 10 M 4 19 L 20 19"
+            : root.name == "folder" ? "M 3 6 L 9 6 L 11 8 L 21 8 L 21 19 L 3 19 Z"
+            : root.name == "check" ? "M 5 12 L 10 17 L 19 7"
+            : root.name == "alert" ? "M 12 4 L 21 19 L 3 19 Z M 12 10 L 12 14 M 12 17 L 12 17.5"
+            : root.name == "info" ? "M 12 3 C 17 3 21 7 21 12 C 21 17 17 21 12 21 C 7 21 3 17 3 12 C 3 7 7 3 12 3 Z M 12 11 L 12 16 M 12 8 L 12 8.5"
+            : root.name == "chevron-down" ? "M 6 9 L 12 15 L 18 9"
+            : root.name == "chevron-right" ? "M 9 6 L 15 12 L 9 18"
+            : root.name == "win-min" ? "M 6 12 L 18 12"
+            : root.name == "win-max" ? "M 6 6 L 18 6 L 18 18 L 6 18 Z"
+            : root.name == "win-restore" ? "M 8 8 L 19 8 L 19 19 L 8 19 Z M 5 15 L 5 5 L 15 5"
+            : root.name == "chart-curve" ? "M 3 18 C 7 18 8 8 12 11 C 16 14 17 5 21 6"
+            : root.name == "chart-bar" ? "M 5 19 L 5 12 M 10 19 L 10 7 M 15 19 L 15 10 M 20 19 L 20 5"
+            : root.name == "network" ? "M 9 4 L 15 4 L 15 9 L 9 9 Z M 3 15 L 9 15 L 9 20 L 3 20 Z M 15 15 L 21 15 L 21 20 L 15 20 Z M 12 9 L 12 12 M 6 15 L 6 12 L 18 12 L 18 15"
+            : root.name == "upload" ? "M 12 15 L 12 4 M 7 9 L 12 4 L 17 9 M 4 19 L 20 19"
+            : "M 12 3 L 20 6.5 L 20 12 C 20 16.8 16.5 20 12 21.5 C 7.5 20 4 16.8 4 12 L 4 6.5 Z";
+    }
+}
+
+export component Card inherits Rectangle {
+    background: Theme.bg-surface;
+    border-radius: Theme.card-radius;
+    border-width: 1px;
+    border-color: Theme.border;
+    clip: true;
+    animate background, border-color { duration: Theme.anim-fast; easing: ease-out; }
+}
+
+export component PillBadge inherits Rectangle {
+    in property <string> text;
+    in property <color> fg: Theme.accent;
+    in property <color> bg: Theme.accent-soft;
+
+    height: 22px;
+    horizontal-stretch: 0;
+    border-radius: 11px;
+    background: bg;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        alignment: center;
+        Text {
+            text: root.text;
+            color: root.fg;
+            font-size: Theme.text-caption;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component SoftButton inherits Rectangle {
+    in property <string> text: "";
+    in property <string> icon-name: "";
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> success: false;
+    in property <bool> ghost: false;
+    in property <bool> compact: false;
+    in property <bool> enabled: true;
+    callback clicked;
+
+    height: compact ? 28px : 34px;
+    horizontal-stretch: 0;
+    border-radius: compact ? 7px : Theme.control-radius;
+    border-width: (primary || danger || success || ghost) ? 0px : 1px;
+    border-color: ta.has-hover ? Theme.accent : Theme.border-strong;
+    background: !enabled ? Theme.bg-elevated
+        : primary ? (ta.pressed ? Theme.accent-pressed : ta.has-hover ? Theme.accent-hover : Theme.accent)
+        : danger ? (ta.pressed ? Theme.danger-pressed : ta.has-hover ? Theme.danger-hover : Theme.danger)
+        : success ? (ta.pressed ? Theme.success-pressed : ta.has-hover ? Theme.success-hover : Theme.success)
+        : ghost ? (ta.pressed ? Theme.bg-pressed : ta.has-hover ? Theme.bg-hover : transparent)
+        : (ta.pressed ? Theme.bg-pressed : ta.has-hover ? Theme.bg-hover : Theme.bg-elevated);
+    animate background, border-color { duration: Theme.anim-fast; easing: ease-out; }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: (icon-name != "" && text == "") ? 7px : (compact ? 10px : 14px);
+        padding-right: (icon-name != "" && text == "") ? 7px : (compact ? 10px : 14px);
+        spacing: (icon-name != "" && text != "") ? 6px : 0px;
+        alignment: center;
+
+        if root.icon-name != "" : Rectangle {
+            width: compact ? 13px : 14px;
+            height: compact ? 13px : 14px;
+            y: (parent.height - self.height) / 2;
+            VectorIcon {
+                name: root.icon-name;
+                icon-size: compact ? 13px : 14px;
+                icon-color: !root.enabled ? Theme.text-muted
+                    : (primary || danger || success) ? #ffffff : Theme.text-primary;
+            }
+        }
+
+        if root.text != "" : Text {
+            text: root.text;
+            color: !root.enabled ? Theme.text-muted
+                : (primary || danger || success) ? #ffffff : Theme.text-primary;
+            font-size: compact ? Theme.text-caption : Theme.text-body;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component ToggleSwitch inherits Rectangle {
+    in-out property <bool> checked: false;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
+    width: 44px;
+    height: 24px;
+    horizontal-stretch: 0;
+    border-radius: 12px;
+    background: !enabled ? Theme.border
+        : checked ? Theme.accent : Theme.border-strong;
+    animate background { duration: Theme.anim-fast; }
+
+    Rectangle {
+        x: root.checked ? parent.width - self.width - 3px : 3px;
+        y: 3px;
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        background: #ffffff;
+        animate x { duration: Theme.anim-fast; easing: ease-out; }
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+export component FilterChip inherits Rectangle {
+    in property <string> text;
+    in property <bool> active: false;
+    callback clicked;
+
+    height: 28px;
+    horizontal-stretch: 0;
+    border-radius: 14px;
+    border-width: 1px;
+    border-color: active ? Theme.accent : Theme.border;
+    background: active ? Theme.accent-soft : (ta.pressed ? Theme.bg-pressed : ta.has-hover ? Theme.bg-hover : Theme.bg-surface);
+    animate background, border-color { duration: Theme.anim-fast; easing: ease-out; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        alignment: center;
+        Text {
+            text: root.text;
+            color: active ? Theme.accent : Theme.text-secondary;
+            font-size: Theme.text-body;
+            font-weight: active ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component SegmentedTab inherits Rectangle {
+    in property <string> text;
+    in property <bool> active: false;
+    callback clicked;
+
+    height: 30px;
+    horizontal-stretch: 0;
+    border-radius: 7px;
+    border-width: active ? 1px : 0px;
+    border-color: active ? Theme.border-strong : transparent;
+    background: active ? Theme.bg-surface : (ta.has-hover ? Theme.bg-hover : transparent);
+    animate background, border-color { duration: Theme.anim-fast; easing: ease-out; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        alignment: center;
+        Text {
+            text: root.text;
+            color: active ? Theme.text-primary : Theme.text-secondary;
+            font-size: Theme.text-body;
+            font-weight: active ? 700 : 500;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component SegmentedBar inherits Rectangle {
+    height: 36px;
+    horizontal-stretch: 0;
+    border-radius: 9px;
+    background: Theme.bg-elevated;
+    border-width: 1px;
+    border-color: Theme.border;
+
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 3px;
+        alignment: start;
+        @children
+    }
+}
+
+export component SearchBox inherits Rectangle {
+    in-out property <string> text: "";
+    in property <string> placeholder: "";
+    callback edited(string);
+    callback accepted(string);
+
+    height: 34px;
+    border-radius: Theme.control-radius;
+    border-width: 1px;
+    border-color: inp.has-focus ? Theme.accent : Theme.border-strong;
+    background: Theme.bg-input;
+    animate border-color { duration: Theme.anim-fast; }
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 8px;
+        spacing: 8px;
+
+        Rectangle {
+            width: 14px;
+            height: 14px;
+            y: (parent.height - self.height) / 2;
+            VectorIcon {
+                name: "search";
+                icon-size: 14px;
+                icon-color: inp.has-focus ? Theme.accent : Theme.text-muted;
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            clip: true;
+
+            if root.text == "" : Text {
+                x: 0px;
+                width: parent.width;
+                height: parent.height;
+                text: root.placeholder;
+                color: Theme.text-muted;
+                font-size: Theme.text-body;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            inp := TextInput {
+                x: 0px;
+                width: parent.width;
+                height: parent.height;
+                text <=> root.text;
+                color: Theme.text-primary;
+                selection-background-color: Theme.accent-soft;
+                selection-foreground-color: Theme.text-primary;
+                font-size: Theme.text-body;
+                vertical-alignment: center;
+                edited => { root.edited(self.text); }
+                accepted => { root.accepted(self.text); }
+            }
+        }
+
+        if root.text != "" : Rectangle {
+            width: 20px;
+            height: 20px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 10px;
+            background: clr-ta.has-hover ? Theme.bg-hover : transparent;
+
+            clr-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.text = "";
+                    root.edited("");
+                }
+            }
+
+            VectorIcon {
+                x: 4px;
+                y: 4px;
+                name: "close";
+                icon-size: 12px;
+                icon-color: Theme.text-secondary;
+            }
+        }
+    }
+}
+
+export component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <string> icon-name: "dashboard";
+    in property <bool> active: false;
+    in property <bool> collapsed: false;
+    in property <bool> show-indicator: false;
+    in property <int> badge-count: 0;
+    callback clicked;
+
+    height: 40px;
+    border-radius: Theme.control-radius;
+    background: active ? Theme.accent-soft : (ta.pressed ? Theme.bg-pressed : ta.has-hover ? Theme.bg-elevated : transparent);
+    animate background { duration: Theme.anim-fast; easing: ease-out; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: collapsed ? 0px : 14px;
+        padding-right: collapsed ? 0px : 10px;
+        spacing: collapsed ? 0px : 10px;
+        alignment: collapsed ? center : start;
+
+        if !root.collapsed && root.show-indicator : Rectangle {
+            width: 3px;
+            height: 18px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 2px;
+            background: root.active ? Theme.accent : transparent;
+        }
+
+        Rectangle {
+            width: 20px;
+            height: 20px;
+            y: (parent.height - self.height) / 2;
+            VectorIcon {
+                x: 2px;
+                y: 2px;
+                name: root.icon-name;
+                icon-color: root.active ? Theme.accent : Theme.text-secondary;
+            }
+            if root.collapsed && root.badge-count > 0 : Rectangle {
+                x: 13px;
+                y: 0px;
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: Theme.danger;
+            }
+        }
+
+        if !root.collapsed : Text {
+            text: root.label;
+            color: root.active ? Theme.text-primary : Theme.text-secondary;
+            font-size: Theme.text-h3;
+            font-weight: root.active ? 700 : 500;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+
+        if !root.collapsed && root.badge-count > 0 : Rectangle {
+            min-width: 20px;
+            height: 20px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 10px;
+            background: Theme.danger;
+            HorizontalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                Text {
+                    text: root.badge-count;
+                    color: #ffffff;
+                    font-size: Theme.text-caption;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}
+
+export component TableHeaderBar inherits Rectangle {
+    height: 32px;
+    background: Theme.bg-table-header;
+
+    Rectangle {
+        y: parent.height - 1px;
+        width: parent.width;
+        height: 1px;
+        background: Theme.border;
+    }
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 12px;
+        @children
+    }
+}

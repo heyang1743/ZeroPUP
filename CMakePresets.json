@@ -1,0 +1,45 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 21,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "win64-msvc",
+      "displayName": "Windows x64 (VS 2022 + Slint SDK)",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/win64",
+      "cacheVariables": {
+        "CMAKE_PREFIX_PATH": "$env{SLINT_SDK_DIR}",
+        "ZEROPUP_BUILD_UI": "ON",
+        "ZEROPUP_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "win64-headless",
+      "displayName": "Windows x64 (Headless Daemon & Tests Only)",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/win64-headless",
+      "cacheVariables": {
+        "ZEROPUP_BUILD_UI": "OFF",
+        "ZEROPUP_BUILD_TESTS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "win64-release",
+      "configurePreset": "win64-msvc",
+      "configuration": "Release"
+    },
+    {
+      "name": "win64-headless-release",
+      "configurePreset": "win64-headless",
+      "configuration": "Release"
+    }
+  ]
+}

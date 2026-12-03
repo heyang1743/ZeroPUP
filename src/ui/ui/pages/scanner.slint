@@ -1,0 +1,346 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, Card, PillBadge, SoftButton, SearchBox, TableHeaderBar } from "../theme.slint";
+import { I18n } from "../i18n.slint";
+import { ScanHitItem } from "../types.slint";
+
+export component ScannerPage inherits Rectangle {
+    in property <bool> connected: false;
+    in property <bool> scan-running: false;
+    in property <string> scan-mode: "quick_pup";
+    in property <int> total-items: 0;
+    in property <int> scanned-items: 0;
+    in property <string> current-item: "";
+    in property <string> finished-at: "";
+    in-out property <string> custom-path-input: "";
+    in property <[ScanHitItem]> hits: [];
+    in property <int> selected-count: 0;
+
+    callback start-quick-scan();
+    callback start-custom-scan(string);
+    callback browse-folder();
+    callback cancel-scan();
+    callback toggle-hit-selected(int, bool);
+    callback select-all-hits(bool);
+    callback remediate-selected();
+    callback allowlist-hit(string, string, string); // (hit_id, file_path, sha256)
+
+    VerticalLayout {
+        padding-left: Theme.page-pad-x;
+        padding-right: Theme.page-pad-x;
+        padding-top: Theme.page-pad-y;
+        padding-bottom: Theme.page-pad-y;
+        spacing: Theme.section-gap;
+
+        // Controls Card
+        Card {
+            VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: space-between;
+
+                    VerticalLayout {
+                        spacing: 3px;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: I18n.zh ? "按需 PUP 深度体检与定向扫描" : "On-Demand PUP & Hijack Scanner";
+                            color: Theme.text-primary;
+                            font-size: Theme.text-h2;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: I18n.zh
+                                ? "快速体检覆盖：注册表自启项、计划任务、第三方服务、IFEO 映像劫持、桌面/任务栏快捷方式劫持与活跃进程"
+                                : "Quick Scan covers: Startup Registry, Scheduled Tasks, Services, IFEO, Browser .lnk Hijacks & Active Processes";
+                            color: Theme.text-secondary;
+                            font-size: Theme.text-caption;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        if !root.scan-running : SoftButton {
+                            text: I18n.zh ? "快速 PUP 体检" : "Quick PUP Scan";
+                            icon-name: "search";
+                            primary: true;
+                            enabled: root.connected;
+                            clicked => { root.start-quick-scan(); }
+                        }
+                        if root.scan-running : SoftButton {
+                            text: I18n.zh ? "停止扫描" : "Cancel Scan";
+                            icon-name: "close";
+                            danger: true;
+                            clicked => { root.cancel-scan(); }
+                        }
+                    }
+                }
+
+                // Custom folder scan row
+                HorizontalLayout {
+                    spacing: 8px;
+                    SearchBox {
+                        horizontal-stretch: 1;
+                        text <=> root.custom-path-input;
+                        placeholder: I18n.zh ? "输入或选择要定向扫描的文件夹路径（例如 D:\\Downloads）..." : "Enter or browse folder path to scan...";
+                        accepted(t) => {
+                            if (t != "" && root.connected && !root.scan-running) {
+                                root.start-custom-scan(t);
+                            }
+                        }
+                    }
+                    SoftButton {
+                        icon-name: "folder";
+                        text: I18n.zh ? "浏览..." : "Browse...";
+                        enabled: root.connected && !root.scan-running;
+                        clicked => { root.browse-folder(); }
+                    }
+                    SoftButton {
+                        text: I18n.zh ? "扫描目录" : "Scan Folder";
+                        enabled: root.connected && !root.scan-running && root.custom-path-input != "";
+                        clicked => { root.start-custom-scan(root.custom-path-input); }
+                    }
+                }
+
+                // Progress bar
+                if root.scan-running || root.total-items > 0 : VerticalLayout {
+                    spacing: 6px;
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Text {
+                            text: root.scan-running
+                                ? ((I18n.zh ? "正在检查: " : "Inspecting: ") + root.current-item)
+                                : ((I18n.zh ? "扫描完成 (" : "Completed (") + root.scanned-items + "/" + root.total-items + ")"
+                                    + (root.finished-at != "" ? (" · " + root.finished-at) : ""));
+                            color: Theme.text-secondary;
+                            font-size: Theme.text-caption;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        Text {
+                            text: root.scanned-items + " / " + root.total-items;
+                            color: Theme.accent;
+                            font-family: Theme.font-mono;
+                            font-size: Theme.text-caption;
+                            font-weight: 600;
+                        }
+                    }
+                    Rectangle {
+                        height: 6px;
+                        border-radius: 3px;
+                        background: Theme.bg-elevated;
+                        Rectangle {
+                            height: parent.height;
+                            border-radius: 3px;
+                            width: root.total-items > 0
+                                ? parent.width * min(1.0, root.scanned-items / root.total-items)
+                                : 0px;
+                            background: root.hits.length > 0 ? Theme.warning : Theme.accent;
+                            animate width { duration: Theme.anim-fast; }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Results Card
+        Card {
+            vertical-stretch: 1;
+
+            VerticalLayout {
+                // Action toolbar
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    padding-top: 12px;
+                    padding-bottom: 12px;
+                    spacing: 10px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: I18n.zh ? "检出项与证据详情" : "Detected Items & Evidence";
+                            color: Theme.text-primary;
+                            font-size: Theme.text-h3;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        PillBadge {
+                            text: root.hits.length + (I18n.zh ? " 项" : " items");
+                            fg: root.hits.length > 0 ? Theme.danger : Theme.success;
+                            bg: root.hits.length > 0 ? Theme.danger-soft : Theme.success-soft;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        if root.hits.length > 0 : SoftButton {
+                            compact: true;
+                            text: I18n.zh ? "全选" : "Select All";
+                            clicked => { root.select-all-hits(true); }
+                        }
+                        if root.hits.length > 0 : SoftButton {
+                            compact: true;
+                            text: I18n.zh ? "取消全选" : "Clear";
+                            clicked => { root.select-all-hits(false); }
+                        }
+                        SoftButton {
+                            compact: true;
+                            danger: true;
+                            enabled: root.selected-count > 0 && !root.scan-running;
+                            text: I18n.zh
+                                ? ("清理并隔离已选 (" + root.selected-count + ")")
+                                : ("Clean & Quarantine (" + root.selected-count + ")");
+                            clicked => { root.remediate-selected(); }
+                        }
+                    }
+                }
+
+                TableHeaderBar {
+                    Text { width: 28px; text: ""; color: Theme.text-muted; font-size: Theme.text-caption; vertical-alignment: center; }
+                    Text { width: 110px; text: I18n.zh ? "类型" : "Type"; color: Theme.text-muted; font-size: Theme.text-caption; font-weight: 600; vertical-alignment: center; }
+                    Text { width: 180px; text: I18n.zh ? "名称 / 规则" : "Name / Rule"; color: Theme.text-muted; font-size: Theme.text-caption; font-weight: 600; vertical-alignment: center; }
+                    Text { horizontal-stretch: 1; text: I18n.zh ? "路径与命中证据" : "Path & Evidence"; color: Theme.text-muted; font-size: Theme.text-caption; font-weight: 600; vertical-alignment: center; }
+                    Text { width: 88px; text: I18n.zh ? "操作" : "Action"; color: Theme.text-muted; font-size: Theme.text-caption; font-weight: 600; vertical-alignment: center; }
+                }
+
+                if root.hits.length == 0 : Rectangle {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 6px;
+                        Text {
+                            text: root.scan-running
+                                ? (I18n.zh ? "正在扫描系统落点与数字签名..." : "Scanning system persistence points & signatures...")
+                                : (I18n.zh ? "未发现 PUP 或劫持威胁" : "No PUP or hijack findings");
+                            color: Theme.text-secondary;
+                            font-size: 14px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                        }
+                        Text {
+                            text: I18n.zh ? "所有受信任微软/正规数字签名软件已自动过滤，避免误报" : "Valid trusted signatures are automatically bypassed to avoid false positives";
+                            color: Theme.text-muted;
+                            font-size: Theme.text-caption;
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+
+                if root.hits.length > 0 : hit-sv := ScrollView {
+                    vertical-stretch: 1;
+                    content-width: self.visible-width;
+
+                    VerticalLayout {
+                        width: hit-sv.visible-width;
+                        alignment: start;
+
+                        for hit[idx] in root.hits : Rectangle {
+                            min-height: 62px;
+                            background: mod(idx, 2) == 0 ? transparent : Theme.bg-elevated;
+
+                            HorizontalLayout {
+                                padding-left: 16px;
+                                padding-right: 16px;
+                                padding-top: 8px;
+                                padding-bottom: 8px;
+                                spacing: 12px;
+
+                                // Custom checkbox
+                                Rectangle {
+                                    width: 28px;
+                                    Rectangle {
+                                        width: 18px;
+                                        height: 18px;
+                                        x: 2px;
+                                        y: (parent.height - 18px) / 2;
+                                        border-radius: 5px;
+                                        border-width: 1px;
+                                        border-color: hit.selected ? Theme.accent : Theme.border-strong;
+                                        background: hit.selected ? Theme.accent : Theme.bg-input;
+                                        TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.toggle-hit-selected(idx, !hit.selected); }
+                                        }
+                                        if hit.selected : Text {
+                                            text: "✓";
+                                            color: #ffffff;
+                                            font-size: 11px;
+                                            font-weight: 700;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    width: 110px;
+                                    alignment: center;
+                                    spacing: 4px;
+                                    PillBadge {
+                                        text: hit.target-kind;
+                                        fg: hit.severity == "high" ? Theme.danger : Theme.warning;
+                                        bg: hit.severity == "high" ? Theme.danger-soft : Theme.warning-soft;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    width: 180px;
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Text {
+                                        text: hit.display-name;
+                                        color: Theme.text-primary;
+                                        font-size: Theme.text-body;
+                                        font-weight: 600;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: hit.rule-id;
+                                        color: Theme.accent;
+                                        font-family: Theme.font-mono;
+                                        font-size: Theme.text-micro;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Text {
+                                        text: hit.evidence;
+                                        color: Theme.warning;
+                                        font-size: Theme.text-caption;
+                                        font-weight: 600;
+                                        wrap: word-wrap;
+                                    }
+                                    Text {
+                                        text: hit.file-path != "" ? hit.file-path : hit.location;
+                                        color: Theme.text-muted;
+                                        font-family: Theme.font-mono;
+                                        font-size: Theme.text-micro;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                Rectangle {
+                                    width: 88px;
+                                    SoftButton {
+                                        y: (parent.height - 28px) / 2;
+                                        compact: true;
+                                        text: I18n.zh ? "信任加白" : "Trust";
+                                        clicked => { root.allowlist-hit(hit.id, hit.file-path, hit.sha256); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

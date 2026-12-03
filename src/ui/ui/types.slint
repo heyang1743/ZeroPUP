@@ -1,0 +1,53 @@
+export struct ScanHitItem {
+    id: string,
+    selected: bool,
+    target-kind: string,
+    display-name: string,
+    rule-id: string,
+    category: string,
+    severity: string,
+    file-path: string,
+    location: string,
+    signer-name: string,
+    signature-valid: bool,
+    sha256: string,
+    evidence: string,
+}
+
+export struct GuardEventItem {
+    id: string,
+    timestamp: string,
+    source: string,
+    action-taken: string,
+    display-name: string,
+    rule-id: string,
+    file-path: string,
+    evidence: string,
+}
+
+export struct QuarantineRowItem {
+    id: string,
+    timestamp: string,
+    display-name: string,
+    rule-id: string,
+    reason: string,
+    original-path: string,
+    target-kind: string,
+    sha256: string,
+}
+
+export struct AllowlistRowItem {
+    id: string,
+    entry-type: string,
+    value: string,
+    note: string,
+    created-at: string,
+}
+
+export struct EngineRowItem {
+    id: string,
+    name: string,
+    description: string,
+    enabled: bool,
+    future-slot: bool,
+}

@@ -1,0 +1,84 @@
+import { Theme, Card, SoftButton, VectorIcon } from "../theme.slint";
+import { I18n } from "../i18n.slint";
+
+export component ConfirmDialog inherits Rectangle {
+    in property <string> title: "";
+    in property <string> message: "";
+    in property <string> confirm-label: "";
+    in property <bool> danger: true;
+
+    callback confirmed();
+    callback cancelled();
+
+    background: #00000088;
+
+    TouchArea {
+        clicked => { root.cancelled(); }
+    }
+
+    Card {
+        width: min(440px, parent.width - 48px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-color: root.danger ? Theme.danger : Theme.border-strong;
+
+        TouchArea {}
+
+        VerticalLayout {
+            padding: 24px;
+            spacing: 16px;
+
+            HorizontalLayout {
+                spacing: 12px;
+                alignment: start;
+
+                Rectangle {
+                    width: 36px;
+                    height: 36px;
+                    border-radius: 18px;
+                    background: root.danger ? Theme.danger-soft : Theme.accent-soft;
+                    VectorIcon {
+                        x: 10px;
+                        y: 10px;
+                        name: root.danger ? "alert" : "info";
+                        icon-color: root.danger ? Theme.danger : Theme.accent;
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 4px;
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    Text {
+                        text: root.title;
+                        color: Theme.text-primary;
+                        font-size: 15px;
+                        font-weight: 700;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: root.message;
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                SoftButton {
+                    text: I18n.btn-cancel;
+                    clicked => { root.cancelled(); }
+                }
+                SoftButton {
+                    text: root.confirm-label != "" ? root.confirm-label : (I18n.zh ? "确认执行" : "Confirm");
+                    danger: root.danger;
+                    primary: !root.danger;
+                    clicked => { root.confirmed(); }
+                }
+            }
+        }
+    }
+}

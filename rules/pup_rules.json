@@ -1,0 +1,140 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-03",
+  "description": "External PUP detection rules (signers, metadata, persistence, shortcut hijack). Hot-reloadable without recompiling.",
+  "pup_signers": [
+    {
+      "id": "PUP.Signer.2345",
+      "name": "2345 Bundled Suite / Adware",
+      "match_contains": "Shanghai 2345",
+      "severity": "high",
+      "category": "adware",
+      "reason": "Known aggressive adware / homepage-hijack publisher signature"
+    },
+    {
+      "id": "PUP.Signer.LudashiBundle",
+      "name": "Ludashi / Bundled Optimizer",
+      "match_contains": "Chengdu Qilu Technology",
+      "severity": "medium",
+      "category": "pup",
+      "reason": "Known bundled optimizer & popup publisher signature"
+    },
+    {
+      "id": "PUP.Signer.MiniNews",
+      "name": "Popup News / Adware Distributor",
+      "match_contains": "MiniNews",
+      "severity": "high",
+      "category": "adware",
+      "reason": "Popup adware publisher signature"
+    },
+    {
+      "id": "PUP.Signer.ZeroPUPTest",
+      "name": "ZeroPUP Test PUP Signer",
+      "match_contains": "ZeroPUP-Test-Signer",
+      "severity": "high",
+      "category": "test",
+      "reason": "Built-in test rule for verifying PUP signer matching"
+    }
+  ],
+  "pup_metadata": [
+    {
+      "id": "PUP.Meta.DownloaderWrapper",
+      "name": "Suspicious High-Speed Downloader Wrapper",
+      "filename_contains": [
+        "高速下载器",
+        "安全下载器",
+        "极速下载器",
+        "_downloader_",
+        "zeropup_test"
+      ],
+      "company_contains": [],
+      "product_contains": [
+        "高速下载器",
+        "ZeroPUP Test"
+      ],
+      "path_contains": [],
+      "severity": "high",
+      "category": "downloader",
+      "reason": "Matches bundled downloader wrapper / test PUP naming pattern"
+    },
+    {
+      "id": "PUP.Meta.FakeCleaner",
+      "name": "Aggressive Popup Cleaner / Wallpaper Suite",
+      "filename_contains": [
+        "mininews.exe",
+        "kuaiyazip",
+        "kuaizip",
+        "kzip",
+        "2345pcsafe",
+        "2345explorer",
+        "popupad"
+      ],
+      "company_contains": [
+        "2345",
+        "Kuaizip"
+      ],
+      "product_contains": [
+        "快压",
+        "2345好压",
+        "迷你资讯",
+        "热点资讯"
+      ],
+      "path_contains": [
+        "\\2345soft\\",
+        "\\kuaizip\\",
+        "\\mininews\\"
+      ],
+      "severity": "high",
+      "category": "adware",
+      "reason": "Matches known PUP/adware metadata or installation footprint"
+    }
+  ],
+  "persistence_patterns": [
+    {
+      "id": "PUP.Persist.SuspiciousTaskOrService",
+      "name": "Known PUP Persistence Task/Service",
+      "name_contains": [
+        "2345",
+        "kuaizip",
+        "mininews",
+        "ludashi_ad",
+        "zeropup_test"
+      ],
+      "command_contains": [
+        "2345soft",
+        "kuaizip",
+        "mininews",
+        "zeropup_test"
+      ],
+      "severity": "high",
+      "category": "persistence",
+      "reason": "Matches known PUP auto-respawn task/service/startup entry"
+    }
+  ],
+  "shortcut_hijack": {
+    "protected_browsers": [
+      "msedge.exe",
+      "chrome.exe",
+      "firefox.exe",
+      "brave.exe",
+      "opera.exe",
+      "360se.exe",
+      "360chrome.exe",
+      "qqbrowser.exe",
+      "sogouexplorer.exe",
+      "iexplore.exe"
+    ],
+    "suspicious_arg_patterns": [
+      "http://",
+      "https://",
+      "2345.com",
+      "hao123.com",
+      "duba.com",
+      "123.sogou.com",
+      "?tn=",
+      "?from=",
+      "&channel=",
+      "zeropup-hijack-test"
+    ]
+  }
+}

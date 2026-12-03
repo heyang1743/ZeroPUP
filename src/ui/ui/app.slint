@@ -1,0 +1,698 @@
+import { Theme, NavItem, SoftButton, PillBadge, VectorIcon } from "theme.slint";
+import { I18n } from "i18n.slint";
+import {
+    ScanHitItem,
+    GuardEventItem,
+    QuarantineRowItem,
+    AllowlistRowItem,
+    EngineRowItem,
+} from "types.slint";
+import { DashboardPage } from "pages/dashboard.slint";
+import { ScannerPage } from "pages/scanner.slint";
+import { GuardPage } from "pages/guard.slint";
+import { QuarantinePage } from "pages/quarantine.slint";
+import { SettingsPage } from "pages/settings.slint";
+import { AlertDialog } from "dialogs/alert_dialog.slint";
+import { ConfirmDialog } from "dialogs/confirm_dialog.slint";
+
+export { Theme, I18n, ScanHitItem, GuardEventItem, QuarantineRowItem, AllowlistRowItem, EngineRowItem }
+
+component CaptionButton inherits Rectangle {
+    in property <string> icon-name: "win-min";
+    in property <bool> danger: false;
+    callback clicked();
+
+    width: 46px;
+    height: Theme.titlebar-h;
+    background: ta.pressed ? (danger ? Theme.danger-pressed : Theme.bg-pressed)
+        : ta.has-hover ? (danger ? Theme.danger : Theme.bg-hover) : transparent;
+    animate background { duration: Theme.anim-fast; easing: ease-out; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    VectorIcon {
+        x: (parent.width - 13px) / 2;
+        y: (parent.height - 13px) / 2;
+        name: root.icon-name;
+        icon-size: 13px;
+        icon-color: (danger && ta.has-hover) ? #ffffff : Theme.text-secondary;
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "ZeroPUP — PUP Guard";
+    no-frame: true;
+    default-font-family: Theme.font-sans;
+    preferred-width: 1120px;
+    preferred-height: 700px;
+    min-width: 906px;
+    min-height: 560px;
+    background: Theme.bg-canvas;
+
+    // Frameless window & navigation state
+    in-out property <bool> is-maximized: false;
+    in-out property <int> active-page: 0;
+    in-out property <bool> sidebar-collapsed: false;
+    in property <string> app-version: "2.0.0";
+    in property <bool> connected: false;
+    in property <bool> service-mode: false;
+    in property <bool> service-installed: false;
+    in property <bool> service-running: false;
+    in-out property <string> toast-message: "";
+    in property <string> toast-kind: "info";
+
+    // Guard status
+    in property <bool> protection-enabled: true;
+    in property <bool> fs-monitor-enabled: true;
+    in property <bool> proc-monitor-enabled: true;
+    in property <int> paused-minutes-left: 0;
+    in property <int> pup-rules-count: 0;
+    in property <int> trusted-signers-count: 0;
+    in property <int> quarantine-count: 0;
+    in property <int> allowlist-count: 0;
+    in property <string> rules-dir: "";
+    in property <string> rules-updated-at: "";
+    in property <[string]> watched-dirs: [];
+    in-out property <string> new-dir-input: "";
+
+    // Scanner state
+    in property <bool> scan-running: false;
+    in property <string> scan-mode: "quick_pup";
+    in property <int> scan-total-items: 0;
+    in property <int> scan-scanned-items: 0;
+    in property <string> scan-current-item: "";
+    in property <string> scan-finished-at: "";
+    in-out property <string> custom-scan-path: "";
+    in property <[ScanHitItem]> scan-hits: [];
+    in property <int> scan-selected-count: 0;
+
+    // Data lists
+    in property <[GuardEventItem]> guard-events: [];
+    in property <[QuarantineRowItem]> quarantine-items: [];
+    in property <[AllowlistRowItem]> allowlist-items: [];
+    in property <[EngineRowItem]> engines: [];
+    in-out property <int> quarantine-tab: 0;
+    in-out property <string> new-allow-type: "path";
+    in-out property <string> new-allow-value: "";
+
+    // Modal: Real-time Alert
+    in-out property <bool> show-alert-dialog: false;
+    in property <string> alert-id: "";
+    in property <string> alert-display-name: "";
+    in property <string> alert-file-path: "";
+    in property <string> alert-rule-id: "";
+    in property <string> alert-signer-name: "";
+    in property <string> alert-evidence: "";
+    in property <string> alert-sha256: "";
+    in property <string> alert-source: "";
+
+    // Modal: Confirm Dialog
+    in-out property <bool> show-confirm: false;
+    in-out property <string> confirm-action: "";
+    in-out property <string> confirm-target-id: "";
+    in-out property <string> confirm-title: "";
+    in-out property <string> confirm-message: "";
+    in-out property <string> confirm-label: "";
+    in-out property <bool> confirm-danger: true;
+
+    // Callbacks
+    callback window-minimize();
+    callback window-toggle-maximize();
+    callback window-close-to-tray();
+    callback sidebar-toggled(bool);
+    callback page-selected(int);
+    callback modal-state-changed(bool);
+
+    callback start-portable-guard();
+    callback install-service();
+    callback uninstall-service();
+    callback start-service();
+    callback stop-service();
+
+    callback start-quick-scan();
+    callback start-custom-scan(string);
+    callback browse-scan-folder();
+    callback cancel-scan();
+    callback toggle-hit-selected(int, bool);
+    callback select-all-hits(bool);
+    callback remediate-selected();
+    callback allowlist-hit(string, string, string);
+
+    callback toggle-protection(bool);
+    callback toggle-fs-monitor(bool);
+    callback toggle-proc-monitor(bool);
+    callback pause-15m();
+    callback add-watched-dir(string);
+    callback remove-watched-dir(int);
+    callback refresh-events();
+
+    callback refresh-quarantine();
+    callback restore-quarantine(string, bool);
+    callback delete-quarantine(string);
+    callback add-allowlist(string, string);
+    callback remove-allowlist(string);
+
+    callback reload-rules();
+    callback open-rules-folder();
+    callback open-data-folder();
+    callback toggle-engine(string, bool);
+    callback theme-changed(bool);
+    callback language-changed(bool);
+
+    callback resolve-alert(string, string);
+    callback copy-text(string);
+
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        border-width: root.is-maximized ? 0px : 1px;
+        border-color: Theme.border;
+        background: Theme.bg-canvas;
+
+        HorizontalLayout {
+            // Sidebar
+            Rectangle {
+                width: root.sidebar-collapsed ? 64px : 228px;
+                background: Theme.bg-sidebar;
+                animate width { duration: Theme.anim-fast; easing: ease-out; }
+
+                Rectangle {
+                    x: parent.width - 1px;
+                    width: 1px;
+                    height: parent.height;
+                    background: Theme.border;
+                }
+
+                VerticalLayout {
+                    // Brand header
+                    Rectangle {
+                        height: Theme.titlebar-h;
+                        HorizontalLayout {
+                            padding-left: root.sidebar-collapsed ? 14px : 16px;
+                            padding-right: 10px;
+                            spacing: 10px;
+                            alignment: space-between;
+
+                            if !root.sidebar-collapsed : HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                Rectangle {
+                                    width: 24px;
+                                    height: 24px;
+                                    y: (parent.height - 24px) / 2;
+                                    border-radius: 6px;
+                                    background: Theme.accent-soft;
+                                    VectorIcon {
+                                        x: 4px;
+                                        y: 4px;
+                                        name: "shield";
+                                        icon-size: 16px;
+                                        icon-color: Theme.accent;
+                                    }
+                                }
+                                Text {
+                                    text: "ZeroPUP";
+                                    color: Theme.text-primary;
+                                    font-size: 15px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                                PillBadge {
+                                    y: (parent.height - 22px) / 2;
+                                    text: "PUP";
+                                    fg: Theme.accent;
+                                    bg: Theme.accent-soft;
+                                }
+                            }
+
+                            Rectangle {
+                                width: 28px;
+                                height: 28px;
+                                y: (parent.height - 28px) / 2;
+                                border-radius: 6px;
+                                background: menu-ta.has-hover ? Theme.bg-hover : transparent;
+                                menu-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.sidebar-collapsed = !root.sidebar-collapsed;
+                                        root.sidebar-toggled(root.sidebar-collapsed);
+                                    }
+                                }
+                                VectorIcon {
+                                    x: 6px;
+                                    y: 6px;
+                                    name: "menu";
+                                    icon-size: 16px;
+                                    icon-color: Theme.text-secondary;
+                                }
+                            }
+                        }
+                    }
+
+                    // Navigation items
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 4px;
+                        vertical-stretch: 1;
+
+                        NavItem {
+                            label: I18n.nav-dashboard;
+                            icon-name: "dashboard";
+                            active: root.active-page == 0;
+                            collapsed: root.sidebar-collapsed;
+                            show-indicator: true;
+                            clicked => { root.active-page = 0; root.page-selected(0); }
+                        }
+                        NavItem {
+                            label: I18n.nav-scanner;
+                            icon-name: "search";
+                            active: root.active-page == 1;
+                            collapsed: root.sidebar-collapsed;
+                            show-indicator: true;
+                            badge-count: root.scan-hits.length;
+                            clicked => { root.active-page = 1; root.page-selected(1); }
+                        }
+                        NavItem {
+                            label: I18n.nav-guard;
+                            icon-name: "shield";
+                            active: root.active-page == 2;
+                            collapsed: root.sidebar-collapsed;
+                            show-indicator: true;
+                            clicked => { root.active-page = 2; root.page-selected(2); }
+                        }
+                        NavItem {
+                            label: I18n.nav-quarantine;
+                            icon-name: "lock";
+                            active: root.active-page == 3;
+                            collapsed: root.sidebar-collapsed;
+                            show-indicator: true;
+                            badge-count: root.quarantine-count;
+                            clicked => { root.active-page = 3; root.page-selected(3); }
+                        }
+                        NavItem {
+                            label: I18n.nav-settings;
+                            icon-name: "settings";
+                            active: root.active-page == 4;
+                            collapsed: root.sidebar-collapsed;
+                            show-indicator: true;
+                            clicked => { root.active-page = 4; root.page-selected(4); }
+                        }
+                    }
+
+                    // Footer status
+                    if !root.sidebar-collapsed : Rectangle {
+                        height: 44px;
+                        Rectangle {
+                            y: 0px;
+                            width: parent.width;
+                            height: 1px;
+                            background: Theme.border;
+                        }
+                        HorizontalLayout {
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            spacing: 8px;
+                            Rectangle {
+                                width: 8px;
+                                height: 8px;
+                                y: (parent.height - 8px) / 2;
+                                border-radius: 4px;
+                                background: !root.connected ? Theme.danger
+                                    : root.protection-enabled ? Theme.success : Theme.warning;
+                            }
+                            Text {
+                                text: !root.connected ? I18n.status-disconnected
+                                    : root.protection-enabled ? I18n.status-protected : I18n.status-paused;
+                                color: Theme.text-secondary;
+                                font-size: Theme.text-caption;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            Text {
+                                text: "v" + root.app-version;
+                                color: Theme.text-muted;
+                                font-family: Theme.font-mono;
+                                font-size: Theme.text-micro;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Right Main Content Column
+            VerticalLayout {
+                horizontal-stretch: 1;
+
+                // Frameless Titlebar
+                Rectangle {
+                    height: Theme.titlebar-h;
+                    background: Theme.bg-sidebar;
+
+                    Rectangle {
+                        y: parent.height - 1px;
+                        width: parent.width;
+                        height: 1px;
+                        background: Theme.border;
+                    }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            HorizontalLayout {
+                                padding-left: Theme.page-pad-x;
+                                padding-right: 12px;
+                                spacing: 10px;
+                                alignment: start;
+
+                                Text {
+                                    text: root.active-page == 0 ? I18n.nav-dashboard
+                                        : root.active-page == 1 ? I18n.nav-scanner
+                                        : root.active-page == 2 ? I18n.nav-guard
+                                        : root.active-page == 3 ? I18n.nav-quarantine
+                                        : I18n.nav-settings;
+                                    color: Theme.text-secondary;
+                                    font-size: Theme.text-h3;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+
+                                if root.connected : Rectangle {
+                                    y: (parent.height - 22px) / 2;
+                                    height: 22px;
+                                    PillBadge {
+                                        text: root.protection-enabled ? I18n.status-protected : I18n.status-paused;
+                                        fg: root.protection-enabled ? Theme.success : Theme.warning;
+                                        bg: root.protection-enabled ? Theme.success-soft : Theme.warning-soft;
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            CaptionButton {
+                                icon-name: "win-min";
+                                clicked => { root.window-minimize(); }
+                            }
+                            CaptionButton {
+                                icon-name: root.is-maximized ? "win-restore" : "win-max";
+                                clicked => { root.window-toggle-maximize(); }
+                            }
+                            CaptionButton {
+                                icon-name: "close";
+                                danger: true;
+                                clicked => { root.window-close-to-tray(); }
+                            }
+                        }
+                    }
+                }
+
+                // Disconnected warning banner
+                if !root.connected : Rectangle {
+                    height: 44px;
+                    background: Theme.warning-soft;
+                    HorizontalLayout {
+                        padding-left: 18px;
+                        padding-right: 18px;
+                        spacing: 12px;
+                        alignment: space-between;
+
+                        Text {
+                            text: I18n.banner-disconnected;
+                            color: Theme.text-primary;
+                            font-size: 12px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                        Rectangle {
+                            height: 28px;
+                            y: (parent.height - 28px) / 2;
+                            SoftButton {
+                                compact: true;
+                                primary: true;
+                                text: I18n.btn-start-portable;
+                                clicked => { root.start-portable-guard(); }
+                            }
+                        }
+                    }
+                }
+
+                // Active Page Host
+                Rectangle {
+                    vertical-stretch: 1;
+
+                    if root.active-page == 0 : DashboardPage {
+                        width: parent.width;
+                        height: parent.height;
+                        connected: root.connected;
+                        protection-enabled: root.protection-enabled;
+                        fs-monitor-enabled: root.fs-monitor-enabled;
+                        proc-monitor-enabled: root.proc-monitor-enabled;
+                        paused-minutes-left: root.paused-minutes-left;
+                        scan-running: root.scan-running;
+                        pup-rules-count: root.pup-rules-count;
+                        trusted-signers-count: root.trusted-signers-count;
+                        quarantine-count: root.quarantine-count;
+                        allowlist-count: root.allowlist-count;
+                        last-scan-hits: root.scan-hits.length;
+                        rules-updated-at: root.rules-updated-at;
+                        recent-events: root.guard-events;
+
+                        start-quick-scan => {
+                            root.active-page = 1;
+                            root.page-selected(1);
+                            root.start-quick-scan();
+                        }
+                        toggle-protection(v) => { root.toggle-protection(v); }
+                        toggle-fs-monitor(v) => { root.toggle-fs-monitor(v); }
+                        toggle-proc-monitor(v) => { root.toggle-proc-monitor(v); }
+                        pause-15m => { root.pause-15m(); }
+                        open-page(p) => { root.active-page = p; root.page-selected(p); }
+                    }
+
+                    if root.active-page == 1 : ScannerPage {
+                        width: parent.width;
+                        height: parent.height;
+                        connected: root.connected;
+                        scan-running: root.scan-running;
+                        scan-mode: root.scan-mode;
+                        total-items: root.scan-total-items;
+                        scanned-items: root.scan-scanned-items;
+                        current-item: root.scan-current-item;
+                        finished-at: root.scan-finished-at;
+                        custom-path-input <=> root.custom-scan-path;
+                        hits: root.scan-hits;
+                        selected-count: root.scan-selected-count;
+
+                        start-quick-scan => { root.start-quick-scan(); }
+                        start-custom-scan(p) => { root.start-custom-scan(p); }
+                        browse-folder => { root.browse-scan-folder(); }
+                        cancel-scan => { root.cancel-scan(); }
+                        toggle-hit-selected(idx, v) => { root.toggle-hit-selected(idx, v); }
+                        select-all-hits(v) => { root.select-all-hits(v); }
+                        remediate-selected => {
+                            root.confirm-action = "remediate-selected";
+                            root.confirm-title = I18n.zh ? "确认清理并隔离所选项目" : "Confirm Remediation";
+                            root.confirm-message = I18n.zh
+                                ? ("将终止关联进程、移除持久化/劫持参数，并将文件安全转移至隔离区（支持随时还原）。共 " + root.scan-selected-count + " 项。")
+                                : ("Terminate matching processes, remove persistence/hijacks, and move files to reversible quarantine (" + root.scan-selected-count + " items).");
+                            root.confirm-label = I18n.zh ? "立即清理" : "Clean Now";
+                            root.confirm-danger = true;
+                            root.show-confirm = true;
+                            root.modal-state-changed(true);
+                        }
+                        allowlist-hit(id, path, hash) => { root.allowlist-hit(id, path, hash); }
+                    }
+
+                    if root.active-page == 2 : GuardPage {
+                        width: parent.width;
+                        height: parent.height;
+                        connected: root.connected;
+                        protection-enabled: root.protection-enabled;
+                        fs-monitor-enabled: root.fs-monitor-enabled;
+                        proc-monitor-enabled: root.proc-monitor-enabled;
+                        watched-dirs: root.watched-dirs;
+                        new-dir-input <=> root.new-dir-input;
+                        events: root.guard-events;
+
+                        toggle-protection(v) => { root.toggle-protection(v); }
+                        toggle-fs-monitor(v) => { root.toggle-fs-monitor(v); }
+                        toggle-proc-monitor(v) => { root.toggle-proc-monitor(v); }
+                        add-watched-dir(d) => { root.add-watched-dir(d); }
+                        remove-watched-dir(idx) => { root.remove-watched-dir(idx); }
+                        refresh-events => { root.refresh-events(); }
+                    }
+
+                    if root.active-page == 3 : QuarantinePage {
+                        width: parent.width;
+                        height: parent.height;
+                        active-tab <=> root.quarantine-tab;
+                        connected: root.connected;
+                        quarantine-items: root.quarantine-items;
+                        allowlist-items: root.allowlist-items;
+                        new-allow-type <=> root.new-allow-type;
+                        new-allow-value <=> root.new-allow-value;
+
+                        refresh-all => { root.refresh-quarantine(); }
+                        restore-quarantine(id, allow) => { root.restore-quarantine(id, allow); }
+                        delete-quarantine(id) => {
+                            root.confirm-action = "delete-quarantine";
+                            root.confirm-target-id = id;
+                            root.confirm-title = I18n.zh ? "彻底删除隔离文件" : "Delete Quarantined Item";
+                            root.confirm-message = I18n.zh
+                                ? "彻底删除后无法再从隔离区还原该文件，确认继续？"
+                                : "Permanently delete this quarantined item? This action cannot be undone.";
+                            root.confirm-label = I18n.zh ? "彻底删除" : "Delete Permanently";
+                            root.confirm-danger = true;
+                            root.show-confirm = true;
+                            root.modal-state-changed(true);
+                        }
+                        add-allowlist(t, v) => { root.add-allowlist(t, v); }
+                        remove-allowlist(id) => { root.remove-allowlist(id); }
+                    }
+
+                    if root.active-page == 4 : SettingsPage {
+                        width: parent.width;
+                        height: parent.height;
+                        connected: root.connected;
+                        service-mode: root.service-mode;
+                        service-installed: root.service-installed;
+                        service-running: root.service-running;
+                        app-version: root.app-version;
+                        rules-dir: root.rules-dir;
+                        rules-updated-at: root.rules-updated-at;
+                        pup-rules-count: root.pup-rules-count;
+                        trusted-signers-count: root.trusted-signers-count;
+                        engines: root.engines;
+
+                        reload-rules => { root.reload-rules(); }
+                        open-rules-folder => { root.open-rules-folder(); }
+                        open-data-folder => { root.open-data-folder(); }
+                        toggle-engine(id, en) => { root.toggle-engine(id, en); }
+                        start-portable-guard => { root.start-portable-guard(); }
+                        install-service => { root.install-service(); }
+                        uninstall-service => { root.uninstall-service(); }
+                        start-service => { root.start-service(); }
+                        stop-service => { root.stop-service(); }
+                        theme-changed(d) => { root.theme-changed(d); }
+                        language-changed(z) => { root.language-changed(z); }
+                    }
+                }
+            }
+        }
+    }
+
+    // Floating Toast Notification
+    Rectangle {
+        x: root.toast-message != "" ? (parent.width - self.width - 20px) : (parent.width + 20px);
+        y: parent.height - self.height - 20px;
+        width: min(440px, parent.width - 40px);
+        height: 40px;
+        opacity: root.toast-message != "" ? 1.0 : 0.0;
+        visible: self.opacity > 0.01;
+        border-radius: 9px;
+        background: Theme.bg-surface;
+        border-width: 1px;
+        border-color: root.toast-kind == "success" ? Theme.success
+            : root.toast-kind == "danger" ? Theme.danger
+            : root.toast-kind == "warning" ? Theme.warning : Theme.accent;
+        animate x, opacity { duration: Theme.anim-normal; easing: ease-out; }
+
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 8px;
+            spacing: 8px;
+            Rectangle {
+                width: 16px;
+                height: 16px;
+                y: (parent.height - 16px) / 2;
+                VectorIcon {
+                    name: root.toast-kind == "success" ? "check"
+                        : root.toast-kind == "danger" || root.toast-kind == "warning" ? "alert" : "info";
+                    icon-size: 15px;
+                    icon-color: root.toast-kind == "success" ? Theme.success
+                        : root.toast-kind == "danger" ? Theme.danger
+                        : root.toast-kind == "warning" ? Theme.warning : Theme.accent;
+                }
+            }
+            Text {
+                text: root.toast-message;
+                color: Theme.text-primary;
+                font-size: 12px;
+                font-weight: 600;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            Rectangle {
+                width: 24px;
+                height: 24px;
+                y: (parent.height - 24px) / 2;
+                border-radius: 6px;
+                background: tc-ta.has-hover ? Theme.bg-hover : transparent;
+                tc-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.toast-message = ""; }
+                }
+                VectorIcon {
+                    x: 6px;
+                    y: 6px;
+                    name: "close";
+                    icon-size: 12px;
+                    icon-color: Theme.text-secondary;
+                }
+            }
+        }
+    }
+
+    if root.show-alert-dialog : AlertDialog {
+        alert-id: root.alert-id;
+        display-name: root.alert-display-name;
+        file-path: root.alert-file-path;
+        rule-id: root.alert-rule-id;
+        signer-name: root.alert-signer-name;
+        evidence: root.alert-evidence;
+        sha256: root.alert-sha256;
+        source: root.alert-source;
+
+        resolve-alert(id, act) => {
+            root.show-alert-dialog = false;
+            root.modal-state-changed(false);
+            root.resolve-alert(id, act);
+        }
+        copy-text(t) => { root.copy-text(t); }
+        dismiss => {
+            root.show-alert-dialog = false;
+            root.modal-state-changed(false);
+        }
+    }
+
+    if root.show-confirm : ConfirmDialog {
+        title: root.confirm-title;
+        message: root.confirm-message;
+        confirm-label: root.confirm-label;
+        danger: root.confirm-danger;
+
+        cancelled => {
+            root.show-confirm = false;
+            root.modal-state-changed(false);
+        }
+        confirmed => {
+            root.show-confirm = false;
+            root.modal-state-changed(false);
+            if (root.confirm-action == "remediate-selected") {
+                root.remediate-selected();
+            } else if (root.confirm-action == "delete-quarantine") {
+                root.delete-quarantine(root.confirm-target-id);
+            }
+        }
+    }
+}

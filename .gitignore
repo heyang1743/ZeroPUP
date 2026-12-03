@@ -1,0 +1,10 @@
+build/
+dist/
+out/
+Data/
+*.user
+*.suo
+*.pdb
+*.ilk
+.vs/
+CMakeUserPresets.json

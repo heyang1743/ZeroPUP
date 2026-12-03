@@ -1,0 +1,34 @@
+export global I18n {
+    in-out property <bool> zh: true;
+
+    // Navigation
+    out property <string> nav-dashboard: zh ? "安全总览" : "Dashboard";
+    out property <string> nav-scanner: zh ? "PUP 扫描" : "PUP Scanner";
+    out property <string> nav-guard: zh ? "实时防护" : "Real-time Guard";
+    out property <string> nav-quarantine: zh ? "隔离与白名单" : "Quarantine & Trust";
+    out property <string> nav-settings: zh ? "规则与设置" : "Rules & Settings";
+
+    // Status
+    out property <string> status-protected: zh ? "防护运行中" : "Protected";
+    out property <string> status-paused: zh ? "防护已暂停" : "Paused";
+    out property <string> status-disconnected: zh ? "后台未连接" : "Disconnected";
+
+    // Common buttons
+    out property <string> btn-cancel: zh ? "取消" : "Cancel";
+    out property <string> btn-refresh: zh ? "刷新" : "Refresh";
+    out property <string> btn-start-portable: zh ? "启动便携后台" : "Start Portable Guard";
+    out property <string> btn-start-service: zh ? "启动系统服务" : "Start Service";
+    out property <string> btn-install-service: zh ? "安装系统服务 (UAC)" : "Install Service (UAC)";
+
+    // Banners
+    out property <string> banner-disconnected: zh
+        ? "ZeroPUPGuard 后台守护进程未运行，点击右侧按钮立即启动（免安装便携模式或系统服务）。"
+        : "ZeroPUPGuard background daemon is not running. Start portable guard or install the Windows service.";
+
+    // Alert dialog
+    out property <string> alert-badge: zh ? "实时 PUP 拦截" : "REAL-TIME PUP ALERT";
+    out property <string> alert-title: zh ? "发现疑似流氓/潜在不受欢迎程序" : "Potentially Unwanted Program Detected";
+    out property <string> alert-quarantine: zh ? "隔离并清理" : "Quarantine & Clean";
+    out property <string> alert-allowlist: zh ? "信任并加白" : "Trust & Allowlist";
+    out property <string> alert-allow-once: zh ? "仅本次放行" : "Allow Once";
+}

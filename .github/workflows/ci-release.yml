@@ -1,0 +1,115 @@
+name: Build, Test & Release ZeroPUP (Windows x64)
+
+on:
+  push:
+    branches: [ 'main' ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ 'main' ]
+  workflow_dispatch:
+
+concurrency:
+  group: zeropup-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  SLINT_VERSION: '1.19.1'
+
+jobs:
+  build-and-test-win64:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout ZeroPUP
+        uses: actions/checkout@v4
+
+      - name: Cache Slint C++ SDK
+        id: slint-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\zp-tools\slint-sdk
+          key: zp-slint-sdk-win64-msvc-${{ env.SLINT_VERSION }}-v1
+
+      - name: Prepare Slint C++ SDK (on cache miss)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $slintDir = "${{ runner.temp }}\zp-tools\slint-sdk"
+          if (-not (Test-Path (Join-Path $slintDir 'lib\cmake\Slint\SlintConfig.cmake'))) {
+            New-Item -ItemType Directory -Force -Path $slintDir | Out-Null
+            $slintExe = "${{ runner.temp }}\Slint-cpp-${{ env.SLINT_VERSION }}-win64-MSVC-AMD64.exe"
+            Write-Output "Downloading Slint C++ SDK ${{ env.SLINT_VERSION }}..."
+            Invoke-WebRequest -Uri "https://github.com/slint-ui/slint/releases/download/v${{ env.SLINT_VERSION }}/Slint-cpp-${{ env.SLINT_VERSION }}-win64-MSVC-AMD64.exe" -OutFile $slintExe
+            7z x $slintExe "-o$slintDir" -y | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "7z failed extracting Slint SDK" }
+            Remove-Item -Force $slintExe
+          }
+          "SLINT_SDK_DIR=$slintDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Configure & Build ZeroPUP (Release x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake --preset win64-msvc
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
+          cmake --build --preset win64-release --parallel
+          if ($LASTEXITCODE -ne 0) { throw "CMake build failed" }
+
+      - name: Run CTest Suite
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ctest --test-dir build\win64 -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw "CTest failed" }
+
+      - name: Package Portable Archive & SHA256SUMS
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0,7))" }
+          $stageDir = "dist\ZeroPUP-$tag-windows-x64-portable"
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          Copy-Item "build\win64\bin\Release\ZeroPUPUI.exe" $stageDir
+          Copy-Item "build\win64\bin\Release\ZeroPUPGuard.exe" $stageDir
+          Copy-Item "build\win64\bin\Release\slint_cpp.dll" $stageDir
+          Copy-Item -Recurse "rules" (Join-Path $stageDir "rules")
+          Copy-Item "LICENSE" $stageDir
+          Copy-Item "README.md" $stageDir
+          Copy-Item "README.zh-CN.md" $stageDir
+
+          $zipPath = "dist\ZeroPUP-$tag-windows-x64-portable.zip"
+          Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -Force
+
+          $hash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $(Split-Path -Leaf $zipPath)" | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding ascii
+
+          "RELEASE_ZIP=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZeroPUP-windows-x64-portable
+          path: |
+            ${{ env.RELEASE_ZIP }}
+            dist/SHA256SUMS.txt
+
+      - name: Generate Build Provenance Attestation (on tag)
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ env.RELEASE_ZIP }}
+
+      - name: Publish GitHub Release (on tag)
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            ${{ env.RELEASE_ZIP }}
+            dist/SHA256SUMS.txt

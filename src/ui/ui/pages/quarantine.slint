@@ -1,0 +1,240 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, Card, PillBadge, SoftButton, SegmentedBar, SegmentedTab, SearchBox, TableHeaderBar } from "../theme.slint";
+import { I18n } from "../i18n.slint";
+import { QuarantineRowItem, AllowlistRowItem } from "../types.slint";
+
+export component QuarantinePage inherits Rectangle {
+    in-out property <int> active-tab: 0; // 0 = Quarantine, 1 = Allowlist
+    in property <bool> connected: false;
+    in property <[QuarantineRowItem]> quarantine-items: [];
+    in property <[AllowlistRowItem]> allowlist-items: [];
+    in-out property <string> new-allow-type: "path";
+    in-out property <string> new-allow-value: "";
+
+    callback refresh-all();
+    callback restore-quarantine(string, bool); // (id, also_allowlist)
+    callback delete-quarantine(string);
+    callback add-allowlist(string, string);    // (type, value)
+    callback remove-allowlist(string);
+
+    VerticalLayout {
+        padding-left: Theme.page-pad-x;
+        padding-right: Theme.page-pad-x;
+        padding-top: Theme.page-pad-y;
+        padding-bottom: Theme.page-pad-y;
+        spacing: Theme.section-gap;
+
+        HorizontalLayout {
+            alignment: space-between;
+            SegmentedBar {
+                SegmentedTab {
+                    text: (I18n.zh ? "隔离区 (" : "Quarantine (") + root.quarantine-items.length + ")";
+                    active: root.active-tab == 0;
+                    clicked => { root.active-tab = 0; }
+                }
+                SegmentedTab {
+                    text: (I18n.zh ? "信任白名单 (" : "Allowlist (") + root.allowlist-items.length + ")";
+                    active: root.active-tab == 1;
+                    clicked => { root.active-tab = 1; }
+                }
+            }
+            SoftButton {
+                compact: true;
+                text: I18n.btn-refresh;
+                clicked => { root.refresh-all(); }
+            }
+        }
+
+        if root.active-tab == 0 : Card {
+            vertical-stretch: 1;
+            VerticalLayout {
+                TableHeaderBar {
+                    Text { width: 132px; text: I18n.zh ? "隔离时间" : "Time"; color: Theme.text-muted; font-size: Theme.text-caption; font-weight: 600; vertical-alignment: center; }
+                    Text { width: 160px; text: I18n.zh ? "名称 / 规则" : "Name / Rule"; color: Theme.text-muted; font-size: Theme.text-caption; font-weight: 600; vertical-alignment: center; }
+                    Text { horizontal-stretch: 1; text: I18n.zh ? "原路径与隔离原因" : "Original Path & Reason"; color: Theme.text-muted; font-size: Theme.text-caption; font-weight: 600; vertical-alignment: center; }
+                    Text { width: 210px; text: I18n.zh ? "操作" : "Actions"; color: Theme.text-muted; font-size: Theme.text-caption; font-weight: 600; vertical-alignment: center; }
+                }
+
+                if root.quarantine-items.length == 0 : Rectangle {
+                    vertical-stretch: 1;
+                    Text {
+                        text: I18n.zh ? "隔离区为空" : "Quarantine vault is empty";
+                        color: Theme.text-muted;
+                        font-size: Theme.text-body;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if root.quarantine-items.length > 0 : q-sv := ScrollView {
+                    vertical-stretch: 1;
+                    content-width: self.visible-width;
+                    VerticalLayout {
+                        width: q-sv.visible-width;
+                        alignment: start;
+                        for item[idx] in root.quarantine-items : Rectangle {
+                            min-height: 58px;
+                            background: mod(idx, 2) == 0 ? transparent : Theme.bg-elevated;
+                            HorizontalLayout {
+                                padding-left: 16px;
+                                padding-right: 16px;
+                                padding-top: 8px;
+                                padding-bottom: 8px;
+                                spacing: 12px;
+                                Text { width: 132px; text: item.timestamp; color: Theme.text-muted; font-family: Theme.font-mono; font-size: Theme.text-caption; vertical-alignment: center; }
+                                VerticalLayout {
+                                    width: 160px;
+                                    alignment: center;
+                                    Text { text: item.display-name; color: Theme.text-primary; font-size: Theme.text-body; font-weight: 600; overflow: elide; }
+                                    Text { text: item.rule-id; color: Theme.accent; font-family: Theme.font-mono; font-size: Theme.text-micro; overflow: elide; }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    Text { text: item.original-path; color: Theme.text-secondary; font-family: Theme.font-mono; font-size: Theme.text-micro; overflow: elide; }
+                                    Text { text: item.reason; color: Theme.text-muted; font-size: Theme.text-caption; overflow: elide; }
+                                }
+                                HorizontalLayout {
+                                    width: 210px;
+                                    spacing: 6px;
+                                    alignment: end;
+                                    SoftButton {
+                                        y: (parent.height - 28px) / 2;
+                                        compact: true;
+                                        text: I18n.zh ? "还原" : "Restore";
+                                        clicked => { root.restore-quarantine(item.id, false); }
+                                    }
+                                    SoftButton {
+                                        y: (parent.height - 28px) / 2;
+                                        compact: true;
+                                        success: true;
+                                        text: I18n.zh ? "还原+加白" : "+Trust";
+                                        clicked => { root.restore-quarantine(item.id, true); }
+                                    }
+                                    SoftButton {
+                                        y: (parent.height - 28px) / 2;
+                                        compact: true;
+                                        danger: true;
+                                        text: I18n.zh ? "删" : "Del";
+                                        clicked => { root.delete-quarantine(item.id); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.active-tab == 1 : Card {
+            vertical-stretch: 1;
+            VerticalLayout {
+                HorizontalLayout {
+                    padding: 14px;
+                    spacing: 8px;
+                    SegmentedBar {
+                        SegmentedTab {
+                            text: I18n.zh ? "路径" : "Path";
+                            active: root.new-allow-type == "path";
+                            clicked => { root.new-allow-type = "path"; }
+                        }
+                        SegmentedTab {
+                            text: "SHA-256";
+                            active: root.new-allow-type == "sha256";
+                            clicked => { root.new-allow-type = "sha256"; }
+                        }
+                        SegmentedTab {
+                            text: I18n.zh ? "签名" : "Signer";
+                            active: root.new-allow-type == "signer";
+                            clicked => { root.new-allow-type = "signer"; }
+                        }
+                    }
+                    SearchBox {
+                        horizontal-stretch: 1;
+                        text <=> root.new-allow-value;
+                        placeholder: I18n.zh ? "输入要永久信任的路径、SHA-256 或签名商名称..." : "Enter path, SHA-256 hash, or signer name to trust...";
+                        accepted(t) => {
+                            if (t != "" && root.connected) {
+                                root.add-allowlist(root.new-allow-type, t);
+                                root.new-allow-value = "";
+                            }
+                        }
+                    }
+                    SoftButton {
+                        primary: true;
+                        text: I18n.zh ? "添加白名单" : "Add Trust";
+                        enabled: root.connected && root.new-allow-value != "";
+                        clicked => {
+                            root.add-allowlist(root.new-allow-type, root.new-allow-value);
+                            root.new-allow-value = "";
+                        }
+                    }
+                }
+
+                TableHeaderBar {
+                    Text { width: 84px; text: I18n.zh ? "类型" : "Type"; color: Theme.text-muted; font-size: Theme.text-caption; font-weight: 600; vertical-alignment: center; }
+                    Text { horizontal-stretch: 1; text: I18n.zh ? "匹配值与备注" : "Value & Note"; color: Theme.text-muted; font-size: Theme.text-caption; font-weight: 600; vertical-alignment: center; }
+                    Text { width: 132px; text: I18n.zh ? "添加时间" : "Added"; color: Theme.text-muted; font-size: Theme.text-caption; font-weight: 600; vertical-alignment: center; }
+                    Text { width: 76px; text: I18n.zh ? "操作" : "Action"; color: Theme.text-muted; font-size: Theme.text-caption; font-weight: 600; vertical-alignment: center; }
+                }
+
+                if root.allowlist-items.length == 0 : Rectangle {
+                    vertical-stretch: 1;
+                    Text {
+                        text: I18n.zh ? "暂无手动添加的白名单例外" : "No custom allowlist entries";
+                        color: Theme.text-muted;
+                        font-size: Theme.text-body;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if root.allowlist-items.length > 0 : a-sv := ScrollView {
+                    vertical-stretch: 1;
+                    content-width: self.visible-width;
+                    VerticalLayout {
+                        width: a-sv.visible-width;
+                        alignment: start;
+                        for entry[idx] in root.allowlist-items : Rectangle {
+                            min-height: 50px;
+                            background: mod(idx, 2) == 0 ? transparent : Theme.bg-elevated;
+                            HorizontalLayout {
+                                padding-left: 16px;
+                                padding-right: 16px;
+                                padding-top: 6px;
+                                padding-bottom: 6px;
+                                spacing: 12px;
+                                Rectangle {
+                                    width: 84px;
+                                    PillBadge {
+                                        y: (parent.height - 22px) / 2;
+                                        text: entry.entry-type;
+                                        fg: Theme.success;
+                                        bg: Theme.success-soft;
+                                    }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    Text { text: entry.value; color: Theme.text-primary; font-family: Theme.font-mono; font-size: Theme.text-caption; overflow: elide; }
+                                    if entry.note != "" : Text { text: entry.note; color: Theme.text-muted; font-size: Theme.text-micro; overflow: elide; }
+                                }
+                                Text { width: 132px; text: entry.created-at; color: Theme.text-muted; font-family: Theme.font-mono; font-size: Theme.text-caption; vertical-alignment: center; }
+                                Rectangle {
+                                    width: 76px;
+                                    SoftButton {
+                                        y: (parent.height - 28px) / 2;
+                                        compact: true;
+                                        danger: true;
+                                        text: I18n.zh ? "移除" : "Remove";
+                                        clicked => { root.remove-allowlist(entry.id); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,164 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, Card, PillBadge, SoftButton } from "../theme.slint";
+import { I18n } from "../i18n.slint";
+
+export component AlertDialog inherits Rectangle {
+    in property <string> alert-id: "";
+    in property <string> display-name: "";
+    in property <string> file-path: "";
+    in property <string> rule-id: "";
+    in property <string> signer-name: "";
+    in property <string> evidence: "";
+    in property <string> sha256: "";
+    in property <string> source: "";
+
+    callback resolve-alert(string, string); // (alert_id, "quarantine" | "allowlist" | "allow_once")
+    callback copy-text(string);
+    callback dismiss();
+
+    background: #00000099;
+    TouchArea {}
+
+    Card {
+        width: min(600px, parent.width - 48px);
+        height: min(440px, parent.height - 48px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-color: Theme.danger;
+        border-width: 2px;
+
+        VerticalLayout {
+            padding: 24px;
+            spacing: 14px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: space-between;
+                HorizontalLayout {
+                    spacing: 8px;
+                    PillBadge {
+                        text: I18n.alert-badge;
+                        fg: Theme.danger;
+                        bg: Theme.danger-soft;
+                    }
+                    if root.source != "" : PillBadge {
+                        text: root.source == "proc_monitor"
+                            ? (I18n.zh ? "进程守护 (已挂起)" : "Process Guard (Suspended)")
+                            : (I18n.zh ? "文件落地监控" : "File Monitor");
+                        fg: Theme.warning;
+                        bg: Theme.warning-soft;
+                    }
+                }
+                if root.file-path != "" : SoftButton {
+                    compact: true;
+                    icon-name: "copy";
+                    text: I18n.zh ? "复制路径" : "Copy Path";
+                    clicked => { root.copy-text(root.file-path); }
+                }
+            }
+
+            Text {
+                text: I18n.alert-title;
+                color: Theme.text-primary;
+                font-size: 17px;
+                font-weight: 700;
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+                border-radius: 8px;
+                background: Theme.bg-elevated;
+                border-width: 1px;
+                border-color: Theme.border;
+
+                sv := ScrollView {
+                    content-width: self.visible-width;
+                    VerticalLayout {
+                        width: sv.visible-width;
+                        alignment: start;
+                        padding: 12px;
+                        spacing: 8px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Text {
+                                text: root.display-name;
+                                color: Theme.text-primary;
+                                font-size: 14px;
+                                font-weight: 700;
+                            }
+                            if root.rule-id != "" : PillBadge {
+                                text: root.rule-id;
+                                fg: Theme.accent;
+                                bg: Theme.accent-soft;
+                            }
+                        }
+
+                        Text {
+                            text: root.file-path;
+                            color: Theme.text-muted;
+                            font-family: Theme.font-mono;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+
+                        if root.signer-name != "" : Text {
+                            text: (I18n.zh ? "数字签名: " : "Signer: ") + root.signer-name;
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+
+                        Text {
+                            text: root.evidence;
+                            color: Theme.warning;
+                            font-size: 12px;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+
+                        if root.sha256 != "" : HorizontalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: "SHA-256: " + root.sha256;
+                                color: Theme.text-muted;
+                                font-family: Theme.font-mono;
+                                font-size: Theme.text-micro;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                            }
+                            SoftButton {
+                                compact: true;
+                                ghost: true;
+                                icon-name: "copy";
+                                clicked => { root.copy-text(root.sha256); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+
+                SoftButton {
+                    text: I18n.alert-allow-once;
+                    clicked => { root.resolve-alert(root.alert-id, "allow_once"); }
+                }
+                SoftButton {
+                    text: I18n.alert-allowlist;
+                    success: true;
+                    clicked => { root.resolve-alert(root.alert-id, "allowlist"); }
+                }
+                SoftButton {
+                    text: I18n.alert-quarantine;
+                    danger: true;
+                    clicked => { root.resolve-alert(root.alert-id, "quarantine"); }
+                }
+            }
+        }
+    }
+}

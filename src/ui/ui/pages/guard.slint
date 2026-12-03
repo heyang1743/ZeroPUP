@@ -1,0 +1,202 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, Card, PillBadge, SoftButton, ToggleSwitch, SearchBox, TableHeaderBar } from "../theme.slint";
+import { I18n } from "../i18n.slint";
+import { GuardEventItem } from "../types.slint";
+
+export component GuardPage inherits Rectangle {
+    in property <bool> connected: false;
+    in property <bool> protection-enabled: true;
+    in property <bool> fs-monitor-enabled: true;
+    in property <bool> proc-monitor-enabled: true;
+    in property <[string]> watched-dirs: [];
+    in-out property <string> new-dir-input: "";
+    in property <[GuardEventItem]> events: [];
+
+    callback toggle-protection(bool);
+    callback toggle-fs-monitor(bool);
+    callback toggle-proc-monitor(bool);
+    callback add-watched-dir(string);
+    callback remove-watched-dir(int);
+    callback refresh-events();
+
+    VerticalLayout {
+        padding-left: Theme.page-pad-x;
+        padding-right: Theme.page-pad-x;
+        padding-top: Theme.page-pad-y;
+        padding-bottom: Theme.page-pad-y;
+        spacing: Theme.section-gap;
+
+        // Guard switches + watched directories
+        Card {
+            VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text {
+                        text: I18n.zh ? "实时守护策略" : "Real-time Guard Policy";
+                        color: Theme.text-primary;
+                        font-size: Theme.text-h2;
+                        font-weight: 700;
+                    }
+                    HorizontalLayout {
+                        spacing: 14px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Text { text: I18n.zh ? "总开关" : "Master"; color: Theme.text-secondary; font-size: Theme.text-body; vertical-alignment: center; }
+                            ToggleSwitch { checked: root.protection-enabled; enabled: root.connected; toggled(v) => { root.toggle-protection(v); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Text { text: I18n.zh ? "文件监控" : "FS Guard"; color: Theme.text-secondary; font-size: Theme.text-body; vertical-alignment: center; }
+                            ToggleSwitch { checked: root.fs-monitor-enabled; enabled: root.connected; toggled(v) => { root.toggle-fs-monitor(v); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Text { text: I18n.zh ? "进程监控" : "Proc Guard"; color: Theme.text-secondary; font-size: Theme.text-body; vertical-alignment: center; }
+                            ToggleSwitch { checked: root.proc-monitor-enabled; enabled: root.connected; toggled(v) => { root.toggle-proc-monitor(v); } }
+                        }
+                    }
+                }
+
+                Text {
+                    text: I18n.zh ? "受监控的下载与落地目录（新写入的 .exe / .msi / .lnk 将自动按 PUP 规则校验）：" : "Watched drop directories (.exe / .msi / .lnk inspected automatically):";
+                    color: Theme.text-secondary;
+                    font-size: Theme.text-caption;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    SearchBox {
+                        horizontal-stretch: 1;
+                        text <=> root.new-dir-input;
+                        placeholder: I18n.zh ? "添加自定义监控目录路径..." : "Add custom directory path to watch...";
+                        accepted(t) => {
+                            if (t != "" && root.connected) {
+                                root.add-watched-dir(t);
+                                root.new-dir-input = "";
+                            }
+                        }
+                    }
+                    SoftButton {
+                        text: I18n.zh ? "添加目录" : "Add Folder";
+                        primary: true;
+                        enabled: root.connected && root.new-dir-input != "";
+                        clicked => {
+                            root.add-watched-dir(root.new-dir-input);
+                            root.new-dir-input = "";
+                        }
+                    }
+                }
+
+                for dir[idx] in root.watched-dirs : Rectangle {
+                    height: 34px;
+                    border-radius: 6px;
+                    background: Theme.bg-elevated;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 8px;
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: dir;
+                            color: Theme.text-primary;
+                            font-family: Theme.font-mono;
+                            font-size: Theme.text-caption;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        SoftButton {
+                            y: (parent.height - 26px) / 2;
+                            compact: true;
+                            ghost: true;
+                            text: I18n.zh ? "移除" : "Remove";
+                            clicked => { root.remove-watched-dir(idx); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Guard events history
+        Card {
+            vertical-stretch: 1;
+            VerticalLayout {
+                HorizontalLayout {
+                    padding: 14px;
+                    alignment: space-between;
+                    Text {
+                        text: I18n.zh ? "实时拦截与告警日志" : "Real-time Interception Log";
+                        color: Theme.text-primary;
+                        font-size: Theme.text-h3;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    SoftButton {
+                        compact: true;
+                        text: I18n.btn-refresh;
+                        clicked => { root.refresh-events(); }
+                    }
+                }
+
+                TableHeaderBar {
+                    Text { width: 132px; text: I18n.zh ? "时间" : "Time"; color: Theme.text-muted; font-size: Theme.text-caption; font-weight: 600; vertical-alignment: center; }
+                    Text { width: 96px; text: I18n.zh ? "来源" : "Source"; color: Theme.text-muted; font-size: Theme.text-caption; font-weight: 600; vertical-alignment: center; }
+                    Text { width: 150px; text: I18n.zh ? "目标程序" : "Target"; color: Theme.text-muted; font-size: Theme.text-caption; font-weight: 600; vertical-alignment: center; }
+                    Text { horizontal-stretch: 1; text: I18n.zh ? "详情与证据" : "Details & Evidence"; color: Theme.text-muted; font-size: Theme.text-caption; font-weight: 600; vertical-alignment: center; }
+                    Text { width: 96px; text: I18n.zh ? "处置" : "Action"; color: Theme.text-muted; font-size: Theme.text-caption; font-weight: 600; vertical-alignment: center; }
+                }
+
+                if root.events.length == 0 : Rectangle {
+                    vertical-stretch: 1;
+                    Text {
+                        text: I18n.zh ? "暂无实时拦截事件" : "No guard events recorded";
+                        color: Theme.text-muted;
+                        font-size: Theme.text-body;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if root.events.length > 0 : ev-sv := ScrollView {
+                    vertical-stretch: 1;
+                    content-width: self.visible-width;
+                    VerticalLayout {
+                        width: ev-sv.visible-width;
+                        alignment: start;
+                        for ev[idx] in root.events : Rectangle {
+                            min-height: 50px;
+                            background: mod(idx, 2) == 0 ? transparent : Theme.bg-elevated;
+                            HorizontalLayout {
+                                padding-left: 16px;
+                                padding-right: 16px;
+                                padding-top: 6px;
+                                padding-bottom: 6px;
+                                spacing: 12px;
+                                Text { width: 132px; text: ev.timestamp; color: Theme.text-muted; font-family: Theme.font-mono; font-size: Theme.text-caption; vertical-alignment: center; }
+                                Text { width: 96px; text: ev.source; color: Theme.accent; font-size: Theme.text-caption; vertical-alignment: center; }
+                                Text { width: 150px; text: ev.display-name; color: Theme.text-primary; font-size: Theme.text-body; font-weight: 600; overflow: elide; vertical-alignment: center; }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    Text { text: ev.evidence; color: Theme.warning; font-size: Theme.text-caption; overflow: elide; }
+                                    Text { text: ev.file-path; color: Theme.text-muted; font-family: Theme.font-mono; font-size: Theme.text-micro; overflow: elide; }
+                                }
+                                Rectangle {
+                                    width: 96px;
+                                    PillBadge {
+                                        y: (parent.height - 22px) / 2;
+                                        text: ev.action-taken;
+                                        fg: ev.action-taken == "quarantined" ? Theme.success : Theme.accent;
+                                        bg: ev.action-taken == "quarantined" ? Theme.success-soft : Theme.accent-soft;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-03",
+  "description": "Trusted Authenticode signers bypassed by PUP heuristics unless explicit hijack indicators exist.",
+  "trusted_signers": [
+    "Microsoft Windows",
+    "Microsoft Corporation",
+    "Microsoft Windows Publisher",
+    "Microsoft Windows Hardware Compatibility Publisher",
+    "Google LLC",
+    "Mozilla Corporation",
+    "Apple Inc.",
+    "Valve Corp.",
+    "NVIDIA Corporation",
+    "Intel Corporation",
+    "Advanced Micro Devices, Inc.",
+    "Realtek Semiconductor Corp.",
+    "GitHub, Inc.",
+    "JetBrains s.r.o.",
+    "Tencent Technology(Shenzhen) Company Limited",
+    "Beijing Huorong Network Technology Co., Ltd."
+  ]
+}
