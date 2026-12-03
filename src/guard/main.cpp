@@ -27,7 +27,7 @@ namespace zeropup {
 
 namespace {
 
-constexpr const char *kAppVersion = "2.0.0";
+constexpr const char *kAppVersion = "1.0.0";
 
 minijson::Value hitToJson(const DetectionHit &h)
 {

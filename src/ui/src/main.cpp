@@ -297,7 +297,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
 
             if (auto opt = uiWeak.lock()) { auto &w = *opt;
                 w->set_connected(true);
-                w->set_app_version(slint::SharedString(res.get("version").asString("2.0.0")));
+                w->set_app_version(slint::SharedString(res.get("version").asString("1.0.0")));
                 w->set_service_mode(res.get("service_mode").asBool(false));
                 w->set_service_installed(res.get("service_installed").asBool(false));
                 w->set_service_running(res.get("service_running").asBool(false));
