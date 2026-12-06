@@ -237,19 +237,12 @@ export component AppWindow inherits Window {
                             if !root.sidebar-collapsed : HorizontalLayout {
                                 spacing: 8px;
                                 alignment: start;
-                                Rectangle {
+                                Image {
                                     width: 24px;
                                     height: 24px;
                                     y: (parent.height - 24px) / 2;
-                                    border-radius: 6px;
-                                    background: Theme.accent-soft;
-                                    VectorIcon {
-                                        x: 4px;
-                                        y: 4px;
-                                        name: "shield";
-                                        icon-size: 16px;
-                                        icon-color: Theme.accent;
-                                    }
+                                    source: @image-url("../assets/ZeroPUP.png");
+                                    image-fit: contain;
                                 }
                                 Text {
                                     text: "ZeroPUP";

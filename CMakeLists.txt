@@ -103,6 +103,7 @@ add_executable(ZeroPUPGuard
     src/guard/registry_monitor.cpp
     src/guard/rpc_server.h
     src/guard/rpc_server.cpp
+    src/guard/ZeroPUPGuard.rc
 )
 target_link_libraries(ZeroPUPGuard PRIVATE zeropup_core zeropup_common)
 if (MSVC)
