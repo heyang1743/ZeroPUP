@@ -7,7 +7,7 @@ export component SettingsPage inherits Rectangle {
     in property <bool> connected: false;
     in property <bool> service-installed: false;
     in property <bool> service-running: false;
-    in property <string> app-version: "1.1.4";
+    in property <string> app-version: "1.1.5";
     in property <string> data-dir: "";
     in property <string> rules-dir: "";
     in property <string> rules-updated-at: "";
@@ -30,11 +30,15 @@ export component SettingsPage inherits Rectangle {
     in property <bool> secure-boot-enabled: false;
     in property <bool> ucpd-enabled: false;
 
+    // v1.1.5 Zero-Trust Tamper PIN state
+    in property <bool> pin-configured: false;
+
     callback reload-rules();
     callback open-rules-folder();
     callback open-data-folder();
     callback open-core-isolation();
     callback open-default-apps();
+    callback open-pin-manager();
     callback toggle-engine(string, bool);
     callback toggle-self-defense(bool);
     callback refresh-tamper-events();
@@ -171,6 +175,80 @@ export component SettingsPage inherits Rectangle {
                                 }
                             }
                         }
+                    }
+                }
+            }
+
+            // v1.1.5 Zero-Trust Open-Source Anti-Tamper Auth & Optional Maintenance PIN Card
+            Card {
+                border-color: root.pin-configured ? Theme.success : Theme.accent;
+
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        spacing: 12px;
+                        VerticalLayout {
+                            spacing: 3px;
+                            horizontal-stretch: 1;
+                            Text {
+                                text: I18n.zh ? "零信任防反操控验证与维护密码（Tamper PIN）"
+                                              : "Zero-Trust Anti-Tamper Auth & Maintenance PIN";
+                                color: Theme.text-primary;
+                                font-size: Theme.text-h2;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: I18n.zh
+                                    ? "所有高危变更（关闭自保护/停服/关闭或暂停防护/关闭引擎/添加白名单/卸载升级）均强制校验管道调用方二进制 SHA-256 及服务端生成的 6 位抗 OCR 图形挑战码；可选叠加 PBKDF2-HMAC-SHA256 维护密码，彻底杜绝恶意软件看透源码后操控后端。"
+                                    : "Sensitive actions (disable self-defense, stop service, weaken guard/engines, add allowlist, uninstall/upgrade) require sealed binary pipe identity + server-rendered 6-digit anti-OCR bitmap challenge, with an optional PBKDF2-HMAC-SHA256 Maintenance PIN.";
+                                color: Theme.text-secondary;
+                                font-size: Theme.text-caption;
+                                wrap: word-wrap;
+                            }
+                        }
+                        SoftButton {
+                            compact: true;
+                            primary: !root.pin-configured;
+                            enabled: root.connected;
+                            text: root.pin-configured
+                                ? (I18n.zh ? "修改 / 清除密码" : "Change / Clear PIN")
+                                : (I18n.zh ? "设置维护密码" : "Set Tamper PIN");
+                            clicked => { root.open-pin-manager(); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        PillBadge {
+                            text: I18n.zh ? "管道 SHA-256 硬验身: 已启用" : "Pipe SHA-256 Auth: ON";
+                            fg: Theme.success;
+                            bg: Theme.success-soft;
+                        }
+                        PillBadge {
+                            text: I18n.zh ? "6 位动态图形挑战码: 已启用" : "6-Digit Visual Challenge: ON";
+                            fg: Theme.success;
+                            bg: Theme.success-soft;
+                        }
+                        PillBadge {
+                            text: root.pin-configured
+                                ? (I18n.zh ? "维护密码 (PBKDF2): 已设置" : "Tamper PIN (PBKDF2): Configured")
+                                : (I18n.zh ? "维护密码: 未设置（可选）" : "Tamper PIN: Optional (Not Set)");
+                            fg: root.pin-configured ? Theme.success : Theme.accent;
+                            bg: root.pin-configured ? Theme.success-soft : Theme.accent-soft;
+                        }
+                    }
+
+                    Text {
+                        text: I18n.zh
+                            ? "防锁死退路：若遗忘维护密码，请重启进入 Windows 安全模式，以管理员运行 ZeroPUPGuard.exe --safe-mode-reset 即可物理重置。"
+                            : "Zero-lockout escape hatch: if you forget your PIN, boot into Windows Safe Mode and run 'ZeroPUPGuard.exe --safe-mode-reset' as Administrator.";
+                        color: Theme.text-muted;
+                        font-family: Theme.font-mono;
+                        font-size: Theme.text-micro;
+                        wrap: word-wrap;
                     }
                 }
             }

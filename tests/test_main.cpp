@@ -17,7 +17,9 @@
 #include "core/scanner/system_enumerator.h"
 #include "core/security/integrity_guard.h"
 #include "core/security/system_hardening.h"
+#include "core/security/tamper_auth.h"
 #include "guard/registry_monitor.h"
+#include "guard/rpc_server.h"
 
 #include <windows.h>
 #include <aclapi.h>
@@ -1127,6 +1129,172 @@ void testV114UserChoiceAndAmsiAndHardening()
     }
 }
 
+void testV115ZeroTrustTamperAuthAndPipeIdentity()
+{
+    std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / L"zeropup_v115_auth_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+
+    const std::wstring authFile = (tmpDir / L"tamper_auth.json").wstring();
+    TamperAuth auth;
+    expect(auth.load(authFile), "TamperAuth initialized cleanly without existing PIN file");
+    expect(!auth.hasPin(), "Tamper PIN defaults to unconfigured (optional)");
+
+    // 1. 6-digit anti-OCR bitmap challenge + single-use + scope + TTL
+    std::string debugCode;
+    auto ch1 = auth.requestChallenge("allowlist_add", 10000ULL, &debugCode);
+    expect(!ch1.challengeId.empty() && debugCode.size() == 6,
+            "TamperAuth generated 6-digit random challenge & challenge_id");
+    std::vector<uint8_t> rgba;
+    const bool decoded = TamperAuth::base64Decode(ch1.rgbaBase64, rgba);
+    const size_t expectedBytes = static_cast<size_t>(ch1.width * ch1.height * 4);
+    expect(decoded && rgba.size() == expectedBytes,
+            "Server-rendered anti-OCR RGBA challenge bitmap decodes to exact dimensions");
+
+    // Check bitmap is non-blank (distinct pixel colors rendered)
+    bool hasVariation = false;
+    for (size_t i = 4; i + 3 < rgba.size(); i += 4) {
+        if (rgba[i] != rgba[0] || rgba[i + 1] != rgba[1] || rgba[i + 2] != rgba[2]) {
+            hasVariation = true;
+            break;
+        }
+    }
+    expect(hasVariation, "Rendered challenge bitmap contains non-uniform high-contrast glyphs");
+
+    // Verify correct code issues single-use maintenance ticket
+    auto vr1 = auth.verifyChallenge(ch1.challengeId, debugCode, "", "allowlist_add", 12000ULL);
+    expect(vr1.ok && !vr1.ticket.empty(), "Valid 6-digit challenge verified and issued ticket");
+
+    // Replay of the exact same challenge_id MUST fail!
+    auto vrReplay = auth.verifyChallenge(ch1.challengeId, debugCode, "", "allowlist_add", 12500ULL);
+    expect(!vrReplay.ok, "Single-use challenge strictly rejects replay attack");
+
+    // Maintenance ticket scope enforcement + single-use consumption
+    expect(!auth.consumeTicket(vr1.ticket, "stop_service", 13000ULL),
+            "Maintenance ticket rejects mismatched action scope");
+    expect(auth.consumeTicket(vr1.ticket, "allowlist_add", 13000ULL),
+            "Maintenance ticket succeeds once for matching scope");
+    expect(!auth.consumeTicket(vr1.ticket, "allowlist_add", 13100ULL),
+            "Maintenance ticket strictly rejects second reuse");
+
+    // TTL expiration test (> 60s)
+    std::string expiredCode;
+    auto chExp = auth.requestChallenge("stop_service", 20000ULL, &expiredCode);
+    auto vrExp = auth.verifyChallenge(chExp.challengeId, expiredCode, "", "stop_service", 90000ULL);
+    expect(!vrExp.ok, "Expired challenge (>60s TTL) is rejected");
+
+    // 2. PBKDF2-HMAC-SHA256 optional Maintenance PIN persistence + random salt
+    std::string pinErr;
+    expect(!auth.setPin("123", pinErr), "Tamper PIN rejects <4 character weak PIN");
+    expect(auth.setPin("ZeroPUP#2026", pinErr), "Tamper PIN saved with PBKDF2-HMAC-SHA256 (120,000 iters)");
+    expect(auth.hasPin(), "TamperAuth reports PIN configured");
+
+    std::string rawJson1;
+    readFileUtf8(authFile, rawJson1);
+    expect(rawJson1.find("ZeroPUP#2026") == std::string::npos
+                    && rawJson1.find("PBKDF2-HMAC-SHA256") != std::string::npos,
+            "tamper_auth.json never stores plaintext PIN and uses PBKDF2-HMAC-SHA256");
+
+    TamperAuth reloaded;
+    expect(reloaded.load(authFile) && reloaded.hasPin(), "Reloaded TamperAuth restores PIN from disk");
+    expect(reloaded.verifyPin("ZeroPUP#2026"), "Reloaded TamperAuth accepts valid PIN");
+    expect(!reloaded.verifyPin("WrongPin999"), "Reloaded TamperAuth rejects wrong PIN");
+
+    // Challenge now requires BOTH 6-digit code AND PIN
+    std::string pinCode;
+    auto chPin = reloaded.requestChallenge("disable_self_defense", 100000ULL, &pinCode);
+    expect(chPin.pinRequired, "Challenge payload signals pinRequired=true when PIN configured");
+    auto vrNoPin = reloaded.verifyChallenge(chPin.challengeId, pinCode, "wrong", "disable_self_defense", 101000ULL);
+    expect(!vrNoPin.ok, "Challenge with valid code but wrong PIN is rejected");
+
+    std::string pinCode2;
+    auto chPin2 = reloaded.requestChallenge("disable_self_defense", 102000ULL, &pinCode2);
+    auto vrGoodPin = reloaded.verifyChallenge(chPin2.challengeId, pinCode2, "ZeroPUP#2026",
+            "disable_self_defense", 103000ULL);
+    expect(vrGoodPin.ok && !vrGoodPin.ticket.empty(), "Challenge with valid 6-digit code + valid PIN succeeds");
+
+    // Re-setting the same PIN must produce a different random salt
+    expect(reloaded.setPin("ZeroPUP#2026", pinErr), "Re-saving identical PIN succeeds");
+    std::string rawJson2;
+    readFileUtf8(authFile, rawJson2);
+    expect(rawJson1 != rawJson2, "PBKDF2 generates a fresh random salt on every PIN update");
+
+    // Clear PIN restores code-only mode
+    expect(reloaded.clearPin(pinErr) && !reloaded.hasPin(), "clearPin cleanly removes configured PIN");
+
+    // 3. Brute-force 5-strike lockout (30s cooldown)
+    TamperAuth bfAuth;
+    bool hitLockout = false;
+    for (int i = 0; i < TamperAuth::kMaxFailedAttempts; ++i) {
+        std::string c;
+        auto ch = bfAuth.requestChallenge("stop_service", 200000ULL + static_cast<uint64_t>(i) * 100ULL, &c);
+        auto r = bfAuth.verifyChallenge(ch.challengeId, "000000", "", "stop_service",
+                200050ULL + static_cast<uint64_t>(i) * 100ULL);
+        if (r.bruteforceTriggered) hitLockout = true;
+    }
+    expect(hitLockout, "5 consecutive failed challenges trigger 30s brute-force lockout");
+    auto chLocked = bfAuth.requestChallenge("stop_service", 201000ULL);
+    expect(chLocked.blockedByLockout && chLocked.lockoutRemainingSec > 0,
+            "New challenge requests are blocked during active brute-force lockout");
+
+    // 4. Live Named Pipe caller hard-identity verification (PID + full path + SHA-256)
+    wchar_t selfExeBuf[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, selfExeBuf, MAX_PATH);
+    const std::wstring selfPath = normalizePath(selfExeBuf);
+    const std::string selfHash = sha256File(selfPath);
+    const std::wstring pipeName = L"\\\\.\\pipe\\ZeroPUPV115CallerAuthTest_" + std::to_wstring(GetCurrentProcessId());
+
+    auto probePipeCaller = [&](const TrustedClientBaseline &baseline, RpcCallerIdentity &outSeen) -> bool {
+        RpcServer srv;
+        srv.setTrustedBaseline(baseline);
+        std::atomic<bool> handled { false };
+        srv.start(pipeName, [&](const std::string &, const minijson::Value &,
+                                    const RpcCallerIdentity &caller, int &, std::string &) {
+            outSeen = caller;
+            handled.store(true);
+            minijson::Value r = minijson::Value::object();
+            r.set("ok", true);
+            return r;
+        });
+        Sleep(80);
+        HANDLE hClient = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+        bool ok = false;
+        if (hClient != INVALID_HANDLE_VALUE) {
+            auto req = makeRpcRequest(1, "status.get", minijson::Value::object());
+            if (writePipeFrameOverlapped(hClient, req.dump(), 3000)) {
+                std::string reply;
+                ok = readPipeFrameOverlapped(hClient, reply, 3000);
+            }
+            CloseHandle(hClient);
+        }
+        srv.stop();
+        return ok && handled.load();
+    };
+
+    TrustedClientBaseline matchingBase;
+    matchingBase.expectedUiPath = selfPath;
+    matchingBase.expectedUiSha256 = selfHash;
+    RpcCallerIdentity seenMatch;
+    expect(probePipeCaller(matchingBase, seenMatch)
+                    && seenMatch.pid == GetCurrentProcessId()
+                    && seenMatch.isTrustedUi,
+            "RpcServer verified pipe caller PID, full path, and exact SHA-256 baseline");
+
+    TrustedClientBaseline tamperedBase = matchingBase;
+    tamperedBase.expectedUiSha256 = "00000000000000000000000000000000000000000000000000000000deadbeef";
+    RpcCallerIdentity seenMismatch;
+    expect(probePipeCaller(tamperedBase, seenMismatch) && !seenMismatch.isTrustedUi,
+            "RpcServer rejected pipe client when SHA-256 did not match sealed baseline");
+
+    // 5. Safe Mode gate: normal desktop/CI environment must NOT report Safe Mode
+    expect(!TamperAuth::isWindowsSafeMode(),
+            "Safe Mode reset gate reports SM_CLEANBOOT == 0 in normal Windows session");
+
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
 } // namespace
 
 int main()
@@ -1150,6 +1318,7 @@ int main()
     testV113PeSectionAndDisguiseHeuristics();
     testV113PupSha256AndContextOverride();
     testV114UserChoiceAndAmsiAndHardening();
+    testV115ZeroTrustTamperAuthAndPipeIdentity();
 
     if (g_failures == 0) {
         std::cout << "\nALL ZEROPUP TESTS PASSED!\n";

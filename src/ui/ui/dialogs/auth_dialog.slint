@@ -1,0 +1,351 @@
+import { Theme, Card, SoftButton, VectorIcon } from "../theme.slint";
+import { I18n } from "../i18n.slint";
+
+component StyledField inherits Rectangle {
+    in-out property <string> text: "";
+    in property <string> placeholder: "";
+    in property <bool> password: false;
+    in property <bool> mono: false;
+    callback accepted();
+
+    height: 36px;
+    border-radius: Theme.control-radius;
+    border-width: 1px;
+    border-color: inp.has-focus ? Theme.accent : Theme.border-strong;
+    background: Theme.bg-input;
+    animate border-color { duration: Theme.anim-fast; }
+
+    Rectangle {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        clip: true;
+
+        if root.text == "" : Text {
+            x: 0px;
+            width: parent.width;
+            height: parent.height;
+            text: root.placeholder;
+            color: Theme.text-muted;
+            font-size: Theme.text-body;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        inp := TextInput {
+            x: 0px;
+            width: parent.width;
+            height: parent.height;
+            text <=> root.text;
+            input-type: root.password ? InputType.password : InputType.text;
+            color: Theme.text-primary;
+            selection-background-color: Theme.accent-soft;
+            selection-foreground-color: Theme.text-primary;
+            font-family: root.mono ? Theme.font-mono : Theme.font-sans;
+            font-size: root.mono ? 15px : Theme.text-body;
+            font-weight: root.mono ? 700 : 400;
+            vertical-alignment: center;
+            accepted => { root.accepted(); }
+        }
+    }
+}
+
+export component AuthChallengePanel inherits Card {
+    in property <string> mode: "challenge"; // "challenge" | "manage-pin"
+    in property <string> title: "";
+    in property <string> description: "";
+    in property <image> challenge-image;
+    in property <bool> pin-required: false;
+    in property <bool> busy: false;
+    in property <string> error-message: "";
+
+    in-out property <string> code-input: "";
+    in-out property <string> pin-input: "";
+    in-out property <string> new-pin-input: "";
+    in-out property <string> confirm-pin-input: "";
+
+    callback refresh-challenge();
+    callback submitted(string, string);              // (code, pin)
+    callback save-pin(string, string, string);       // (code, current_pin, new_pin)
+    callback clear-pin(string, string);              // (code, current_pin)
+    callback cancelled();
+
+    border-color: Theme.accent;
+
+    VerticalLayout {
+        padding: 22px;
+        spacing: 14px;
+
+        // Header
+        HorizontalLayout {
+            spacing: 12px;
+            alignment: start;
+
+            Rectangle {
+                width: 38px;
+                height: 38px;
+                border-radius: 19px;
+                background: Theme.accent-soft;
+                VectorIcon {
+                    x: 10px;
+                    y: 10px;
+                    name: "shield";
+                    icon-size: 18px;
+                    icon-color: Theme.accent;
+                }
+            }
+
+            VerticalLayout {
+                spacing: 3px;
+                horizontal-stretch: 1;
+                alignment: center;
+                Text {
+                    text: root.title != "" ? root.title
+                        : (I18n.zh ? "零信任安全验证" : "Zero-Trust Security Verification");
+                    color: Theme.text-primary;
+                    font-size: 15px;
+                    font-weight: 700;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: root.description;
+                    color: Theme.text-secondary;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        // Server-rendered anti-OCR 6-digit bitmap (plaintext never leaves LocalSystem service)
+        VerticalLayout {
+            spacing: 6px;
+            Text {
+                text: I18n.zh ? "1. 请输入下方 6 位动态图形验证码" : "1. Enter the 6-digit dynamic visual code";
+                color: Theme.text-secondary;
+                font-size: 12px;
+                font-weight: 600;
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+
+                Rectangle {
+                    width: 196px;
+                    height: 60px;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Theme.border-strong;
+                    background: #141923;
+                    clip: true;
+
+                    Image {
+                        x: 2px;
+                        y: 2px;
+                        width: 192px;
+                        height: 56px;
+                        source: root.challenge-image;
+                        image-fit: fill;
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 6px;
+                    horizontal-stretch: 1;
+                    SoftButton {
+                        compact: true;
+                        enabled: !root.busy;
+                        text: I18n.zh ? "换一张验证码" : "Refresh Code";
+                        clicked => { root.refresh-challenge(); }
+                    }
+                    Text {
+                        text: I18n.zh ? "单次有效 · 60 秒过期" : "Single-use · 60s TTL";
+                        color: Theme.text-muted;
+                        font-size: 11px;
+                    }
+                }
+            }
+
+            StyledField {
+                text <=> root.code-input;
+                mono: true;
+                placeholder: I18n.zh ? "输入 6 位数字验证码" : "Enter 6-digit code";
+                accepted => {
+                    if (root.mode == "challenge" && !root.busy) {
+                        root.submitted(root.code-input, root.pin-input);
+                    }
+                }
+            }
+        }
+
+        // Current / Maintenance PIN field (shown when PIN is configured)
+        if root.pin-required : VerticalLayout {
+            spacing: 6px;
+            Text {
+                text: root.mode == "manage-pin"
+                    ? (I18n.zh ? "2. 输入当前维护密码（Tamper PIN）" : "2. Enter current Maintenance PIN")
+                    : (I18n.zh ? "2. 请输入维护密码（Tamper PIN）" : "2. Enter Maintenance PIN");
+                color: Theme.text-secondary;
+                font-size: 12px;
+                font-weight: 600;
+            }
+            StyledField {
+                text <=> root.pin-input;
+                password: true;
+                placeholder: I18n.zh ? "输入维护密码" : "Enter Maintenance PIN";
+                accepted => {
+                    if (root.mode == "challenge" && !root.busy) {
+                        root.submitted(root.code-input, root.pin-input);
+                    }
+                }
+            }
+        }
+
+        // New PIN fields (manage-pin mode only)
+        if root.mode == "manage-pin" : VerticalLayout {
+            spacing: 6px;
+            Text {
+                text: I18n.zh ? "设置新维护密码（4~32 位，可选）" : "New Maintenance PIN (4-32 chars)";
+                color: Theme.text-secondary;
+                font-size: 12px;
+                font-weight: 600;
+            }
+            StyledField {
+                text <=> root.new-pin-input;
+                password: true;
+                placeholder: I18n.zh ? "输入新维护密码（4~32 位）" : "Enter new PIN (4-32 chars)";
+            }
+            StyledField {
+                text <=> root.confirm-pin-input;
+                password: true;
+                placeholder: I18n.zh ? "再次输入确认新密码" : "Confirm new PIN";
+                accepted => {
+                    if (!root.busy) {
+                        if (root.new-pin-input == root.confirm-pin-input) {
+                            root.save-pin(root.code-input, root.pin-input, root.new-pin-input);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Error banner
+        if root.error-message != "" : Rectangle {
+            min-height: 32px;
+            border-radius: 6px;
+            background: Theme.danger-soft;
+            border-width: 1px;
+            border-color: Theme.danger;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                Text {
+                    text: root.error-message;
+                    color: Theme.danger;
+                    font-size: 12px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        // Action buttons
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: 8px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                if root.mode == "manage-pin" && root.pin-required : SoftButton {
+                    danger: true;
+                    enabled: !root.busy;
+                    text: I18n.zh ? "清除维护密码" : "Clear PIN";
+                    clicked => { root.clear-pin(root.code-input, root.pin-input); }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                SoftButton {
+                    enabled: !root.busy;
+                    text: I18n.btn-cancel;
+                    clicked => { root.cancelled(); }
+                }
+                if root.mode == "challenge" : SoftButton {
+                    primary: true;
+                    enabled: !root.busy;
+                    text: root.busy
+                        ? (I18n.zh ? "验证中..." : "Verifying...")
+                        : (I18n.zh ? "验证并继续" : "Verify & Continue");
+                    clicked => { root.submitted(root.code-input, root.pin-input); }
+                }
+                if root.mode == "manage-pin" : SoftButton {
+                    primary: true;
+                    enabled: !root.busy && root.new-pin-input != "" && root.new-pin-input == root.confirm-pin-input;
+                    text: root.busy
+                        ? (I18n.zh ? "保存中..." : "Saving...")
+                        : (I18n.zh ? "保存维护密码" : "Save PIN");
+                    clicked => { root.save-pin(root.code-input, root.pin-input, root.new-pin-input); }
+                }
+            }
+        }
+    }
+}
+
+export component AuthChallengeDialog inherits Rectangle {
+    in property <string> mode: "challenge";
+    in property <string> title: "";
+    in property <string> description: "";
+    in property <image> challenge-image;
+    in property <bool> pin-required: false;
+    in property <bool> busy: false;
+    in property <string> error-message: "";
+
+    in-out property <string> code-input: "";
+    in-out property <string> pin-input: "";
+    in-out property <string> new-pin-input: "";
+    in-out property <string> confirm-pin-input: "";
+
+    callback refresh-challenge();
+    callback submitted(string, string);
+    callback save-pin(string, string, string);
+    callback clear-pin(string, string);
+    callback cancelled();
+
+    background: #00000088;
+
+    TouchArea {
+        clicked => {
+            if (!root.busy) {
+                root.cancelled();
+            }
+        }
+    }
+
+    AuthChallengePanel {
+        width: min(468px, parent.width - 40px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+
+        mode: root.mode;
+        title: root.title;
+        description: root.description;
+        challenge-image: root.challenge-image;
+        pin-required: root.pin-required;
+        busy: root.busy;
+        error-message: root.error-message;
+        code-input <=> root.code-input;
+        pin-input <=> root.pin-input;
+        new-pin-input <=> root.new-pin-input;
+        confirm-pin-input <=> root.confirm-pin-input;
+
+        refresh-challenge => { root.refresh-challenge(); }
+        submitted(c, p) => { root.submitted(c, p); }
+        save-pin(c, cur, nw) => { root.save-pin(c, cur, nw); }
+        clear-pin(c, cur) => { root.clear-pin(c, cur); }
+        cancelled => { root.cancelled(); }
+    }
+}

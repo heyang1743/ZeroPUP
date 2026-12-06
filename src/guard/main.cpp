@@ -4,6 +4,7 @@
 #include "common/minijson.h"
 #include "common/paths.h"
 #include "common/self_defense.h"
+#include "common/sha256.h"
 #include "core/engines/engine_registry.h"
 #include "core/remediation/allowlist.h"
 #include "core/remediation/cleaner.h"
@@ -13,6 +14,7 @@
 #include "core/scanner/system_enumerator.h"
 #include "core/security/integrity_guard.h"
 #include "core/security/system_hardening.h"
+#include "core/security/tamper_auth.h"
 #include "guard/fs_monitor.h"
 #include "guard/proc_monitor.h"
 #include "guard/registry_monitor.h"
@@ -33,7 +35,7 @@ namespace zeropup {
 
 namespace {
 
-constexpr const char *kAppVersion = "1.1.4";
+constexpr const char *kAppVersion = "1.1.5";
 
 uint64_t queryUnbiasedMs()
 {
@@ -152,6 +154,27 @@ public:
             std::lock_guard<std::mutex> lock(m_mutex);
             saveConfigLocked();
         }
+
+        // v1.1.5 Zero-Trust Challenge/PIN Auth store + trusted binary SHA-256 baseline
+        m_tamperAuthPath = (std::filesystem::path(m_dataDir) / L"tamper_auth.json").wstring();
+        if (!std::filesystem::exists(m_tamperAuthPath)) {
+            writeFileUtf8Atomic(m_tamperAuthPath, "{\n  \"version\": 1,\n  \"enabled\": false\n}\n");
+        }
+        m_tamperAuth.load(m_tamperAuthPath);
+
+        TrustedClientBaseline clientBaseline;
+        clientBaseline.expectedGuardPath = normalizePath(
+                (std::filesystem::path(m_installDir) / L"ZeroPUPGuard.exe").wstring());
+        clientBaseline.expectedGuardSha256 = sha256File(clientBaseline.expectedGuardPath);
+        clientBaseline.expectedUiPath = normalizePath(
+                (std::filesystem::path(m_installDir) / L"ZeroPUPUI.exe").wstring());
+        clientBaseline.expectedUiSha256 = sha256File(clientBaseline.expectedUiPath);
+        m_rpc.setTrustedBaseline(clientBaseline);
+        logInfo("GuardDaemon", "Sealed trusted RPC client baseline: UI="
+                + (clientBaseline.expectedUiSha256.empty()
+                        ? std::string("missing")
+                        : clientBaseline.expectedUiSha256.substr(0, 12)));
+
         sealAllProtectedFiles();
         return true;
     }
@@ -162,24 +185,37 @@ public:
         applyMonitors();
 
         m_rpc.start(kPipeName,
-                [this](const std::string &method, const minijson::Value &params, bool callerIsAdmin,
+                [this](const std::string &method, const minijson::Value &params,
+                        const RpcCallerIdentity &caller,
                         int &errCode, std::string &errMsg) {
-                    return handleRpc(method, params, callerIsAdmin, errCode, errMsg);
+                    return handleRpc(method, params, caller, errCode, errMsg);
                 });
 
         uint64_t lastIntegrityCheck = GetTickCount64();
 
         while (!externalStop.load() && !m_shutdownRequested.load()) {
             bool needReapply = false;
+            bool needRelock = false;
             bool selfDef = false;
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
+                const uint64_t nowTick = GetTickCount64();
+                if (m_maintenanceUnlocked && m_maintenanceUnlockUntilTick != 0
+                        && nowTick >= m_maintenanceUnlockUntilTick) {
+                    m_maintenanceUnlocked = false;
+                    m_maintenanceUnlockUntilTick = 0;
+                    needRelock = true;
+                }
                 selfDef = m_config.selfDefenseEnabled && !m_maintenanceUnlocked;
-                if (m_config.pausedUntilTick != 0 && GetTickCount64() >= m_config.pausedUntilTick) {
+                if (m_config.pausedUntilTick != 0 && nowTick >= m_config.pausedUntilTick) {
                     m_config.pausedUntilTick = 0;
                     m_config.protectionEnabled = true;
                     needReapply = true;
                 }
+            }
+            if (needRelock) {
+                logInfo("GuardDaemon", "Maintenance window expired; automatically re-locking Self-Defense");
+                applySelfDefense();
             }
             if (needReapply) {
                 applyMonitors();
@@ -276,6 +312,7 @@ private:
         m_integrity.sealFile("vulnerable_drivers.json", (rdir / L"vulnerable_drivers.json").wstring());
         m_integrity.sealFile("guard_config.json", m_configPath);
         m_integrity.sealFile("allowlist.json", m_allowlistPath);
+        m_integrity.sealFile("tamper_auth.json", m_tamperAuthPath);
     }
 
     void recordTamperEvent(TamperEvent ev)
@@ -502,9 +539,78 @@ private:
         m_rpc.broadcastNotification("event.guardAlert", eventToJson(ev));
     }
 
-    minijson::Value handleRpc(const std::string &method, const minijson::Value &params,
-            bool callerIsAdmin, int &errCode, std::string &errMsg)
+    bool isReadOnlyRpcMethod(const std::string &method) const
     {
+        return method == "status.get"
+                || method == "security.getAuthStatus"
+                || method == "security.listTamperEvents"
+                || method == "guard.listEvents"
+                || method == "scan.getResults"
+                || method == "quarantine.list"
+                || method == "allowlist.list"
+                || method == "engines.list";
+    }
+
+    bool requiresChallengeAuth() const
+    {
+        if (!m_serviceMode) return false;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_config.selfDefenseEnabled && !m_maintenanceUnlocked;
+    }
+
+    void recordUnauthorizedRpcTamper(const std::string &kind, const std::string &method,
+            const RpcCallerIdentity &caller, const std::string &extra = {})
+    {
+        TamperEvent ev;
+        ev.id = "tmp-" + std::to_string(GetTickCount64()) + "-"
+                + std::to_string(m_tamperSeq.fetch_add(1));
+        ev.timestamp = currentTimestamp();
+        ev.kind = kind;
+        ev.target = caller.imagePath.empty()
+                ? ("PID " + std::to_string(caller.pid))
+                : wideToUtf8(caller.imagePath);
+        ev.details = "Blocked '" + method + "' from PID " + std::to_string(caller.pid)
+                + " (" + ev.target + ")" + (extra.empty() ? "" : (": " + extra));
+        recordTamperEvent(std::move(ev));
+    }
+
+    bool verifyChallengeTicketOrReject(const minijson::Value &params, const std::string &scope,
+            const std::string &method, const RpcCallerIdentity &caller,
+            int &errCode, std::string &errMsg)
+    {
+        if (!requiresChallengeAuth()) {
+            return true;
+        }
+        const std::string ticket = params.get("auth_ticket").asString();
+        if (m_tamperAuth.consumeTicket(ticket, scope)) {
+            return true;
+        }
+        errCode = -32010;
+        errMsg = "Human verification required (challenge_required:" + scope + ")";
+        if (!ticket.empty() || caller.isTrustedGuard) {
+            recordUnauthorizedRpcTamper("unauthorized_ticket", method, caller,
+                    "Missing or invalid maintenance ticket for scope '" + scope + "'");
+        }
+        return false;
+    }
+
+    minijson::Value handleRpc(const std::string &method, const minijson::Value &params,
+            const RpcCallerIdentity &caller, int &errCode, std::string &errMsg)
+    {
+        // v1.1.5 Layer 1 Zero-Trust Gate: In service mode, ALL mutating / security RPCs
+        // MUST originate from the verified ZeroPUPUI.exe or ZeroPUPGuard.exe inside InstallDir
+        // with matching sealed SHA-256 baseline. External processes/scripts are hard-rejected!
+        if (m_serviceMode && !isReadOnlyRpcMethod(method)) {
+            const bool trustedCaller = caller.isTrustedUi || caller.isTrustedGuard;
+            if (!trustedCaller) {
+                errCode = -32003;
+                errMsg = "Untrusted RPC client rejected by ZeroPUP Self-Defense";
+                recordUnauthorizedRpcTamper("untrusted_rpc_client", method, caller,
+                        "Caller path/SHA-256 did not match sealed ZeroPUP binaries");
+                return minijson::Value::object();
+            }
+        }
+
         if (method == "status.get") {
             auto snap = m_rules.snapshot();
             minijson::Value res = minijson::Value::object();
@@ -542,6 +648,11 @@ private:
             res.set("secure_boot_enabled", hard.secureBootEnabled);
             res.set("ucpd_enabled", hard.ucpdEnabled);
 
+            // v1.1.5 Zero-trust Tamper Auth telemetry
+            const auto authSt = m_tamperAuth.status();
+            res.set("pin_configured", authSt.pinConfigured);
+            res.set("auth_lockout_remaining_sec", authSt.lockoutRemainingSec);
+
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 int pausedMins = 0;
@@ -553,6 +664,7 @@ private:
                 res.set("proc_monitor_enabled", m_config.procMonitorEnabled);
                 res.set("reg_monitor_enabled", m_config.regMonitorEnabled);
                 res.set("self_defense_enabled", m_config.selfDefenseEnabled && !m_maintenanceUnlocked);
+                res.set("maintenance_unlocked", m_maintenanceUnlocked);
                 res.set("paused_minutes_left", pausedMins);
                 res.set("pending_alerts_count", static_cast<int>(m_pendingAlerts.size()));
                 res.set("events_count", static_cast<int>(m_events.size()));
@@ -567,16 +679,139 @@ private:
             return res;
         }
 
-        if (method == "security.prepareMaintenance") {
-            if (!callerIsAdmin) {
-                errCode = -32001;
-                errMsg = "Administrator privileges required for maintenance unlock";
+        if (method == "security.getAuthStatus") {
+            const auto st = m_tamperAuth.status();
+            int maintSec = 0;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (m_maintenanceUnlocked && m_maintenanceUnlockUntilTick > GetTickCount64()) {
+                    maintSec = static_cast<int>(
+                            (m_maintenanceUnlockUntilTick - GetTickCount64() + 999) / 1000);
+                }
+            }
+            minijson::Value res = minijson::Value::object();
+            res.set("pin_configured", st.pinConfigured);
+            res.set("lockout_remaining_sec", st.lockoutRemainingSec);
+            res.set("maintenance_window_remaining_sec", maintSec);
+            return res;
+        }
+
+        if (method == "security.requestChallenge") {
+            if (m_serviceMode && !caller.isTrustedUi) {
+                errCode = -32003;
+                errMsg = "Challenge requests are restricted to verified ZeroPUPUI";
+                recordUnauthorizedRpcTamper("untrusted_challenge_request", method, caller);
                 return minijson::Value::object();
             }
-            logInfo("GuardDaemon", "Authorized maintenance unlock requested (upgrade/uninstall)");
+            const std::string action = params.get("action").asString("general");
+            auto ch = m_tamperAuth.requestChallenge(action);
+            if (ch.blockedByLockout) {
+                errCode = -32011;
+                errMsg = ch.error;
+                return minijson::Value::object();
+            }
+            if (ch.challengeId.empty()) {
+                errCode = -32012;
+                errMsg = ch.error.empty() ? "Failed to generate challenge" : ch.error;
+                return minijson::Value::object();
+            }
+            minijson::Value res = minijson::Value::object();
+            res.set("challenge_id", ch.challengeId);
+            res.set("width", ch.width);
+            res.set("height", ch.height);
+            res.set("rgba_base64", ch.rgbaBase64);
+            res.set("expires_in_sec", ch.expiresInSec);
+            res.set("pin_required", ch.pinRequired);
+            return res;
+        }
+
+        if (method == "security.verifyChallenge") {
+            if (m_serviceMode && !caller.isTrustedUi) {
+                errCode = -32003;
+                errMsg = "Challenge verification is restricted to verified ZeroPUPUI";
+                return minijson::Value::object();
+            }
+            const std::string chId = params.get("challenge_id").asString();
+            const std::string code = params.get("code").asString();
+            const std::string pin = params.get("pin").asString();
+            const std::string action = params.get("action").asString();
+
+            auto vr = m_tamperAuth.verifyChallenge(chId, code, pin, action);
+            if (!vr.ok) {
+                if (vr.bruteforceTriggered) {
+                    recordUnauthorizedRpcTamper("auth_bruteforce", method, caller,
+                            "5 consecutive failed verification attempts; 30s lockout activated");
+                }
+                errCode = vr.lockoutRemainingSec > 0 ? -32011 : -32010;
+                errMsg = vr.error;
+                return minijson::Value::object();
+            }
+            minijson::Value res = minijson::Value::object();
+            res.set("ok", true);
+            res.set("ticket", vr.ticket);
+            res.set("expires_in_sec", vr.ticketExpiresInSec);
+            return res;
+        }
+
+        if (method == "security.setPin") {
+            if (m_serviceMode && !caller.isTrustedUi) {
+                errCode = -32003;
+                errMsg = "PIN management is restricted to verified ZeroPUPUI";
+                return minijson::Value::object();
+            }
+            const std::string chId = params.get("challenge_id").asString();
+            const std::string code = params.get("code").asString();
+            const std::string currentPin = params.get("current_pin").asString();
+            const std::string newPin = params.get("new_pin").asString();
+
+            // Verify 6-digit challenge (+ current PIN if already configured)
+            auto vr = m_tamperAuth.verifyChallenge(chId, code, currentPin, "manage_pin");
+            if (!vr.ok) {
+                if (vr.bruteforceTriggered) {
+                    recordUnauthorizedRpcTamper("auth_bruteforce", method, caller,
+                            "Repeated failed PIN management attempts; 30s lockout activated");
+                }
+                errCode = vr.lockoutRemainingSec > 0 ? -32011 : -32010;
+                errMsg = vr.error;
+                return minijson::Value::object();
+            }
+
+            std::string pinErr;
+            bool ok = false;
+            {
+                std::lock_guard<std::mutex> iLock(m_integrityOpMutex);
+                if (newPin.empty()) {
+                    ok = m_tamperAuth.clearPin(pinErr);
+                } else {
+                    ok = m_tamperAuth.setPin(newPin, pinErr);
+                }
+                if (ok) {
+                    m_integrity.refreshSeal("tamper_auth.json");
+                }
+            }
+            if (!ok) {
+                errCode = -32602;
+                errMsg = pinErr;
+                return minijson::Value::object();
+            }
+            logInfo("GuardDaemon", newPin.empty()
+                    ? "Maintenance Tamper PIN cleared by verified user"
+                    : "Maintenance Tamper PIN updated (PBKDF2-HMAC-SHA256)");
+            minijson::Value res = minijson::Value::object();
+            res.set("ok", true);
+            res.set("pin_configured", m_tamperAuth.hasPin());
+            return res;
+        }
+
+        if (method == "security.prepareMaintenance") {
+            if (!verifyChallengeTicketOrReject(params, "maintenance_unlock", method, caller, errCode, errMsg)) {
+                return minijson::Value::object();
+            }
+            logInfo("GuardDaemon", "Authorized maintenance unlock granted (5-min window)");
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 m_maintenanceUnlocked = true;
+                m_maintenanceUnlockUntilTick = GetTickCount64() + 300000ULL;
             }
             applySelfDefense();
             // Explicitly ensure install & data dirs are unlocked for Inno Setup
@@ -584,7 +819,7 @@ private:
                 SelfDefense::setDirectoryHardened(m_installDir, false, true, nullptr);
             }
             SelfDefense::setDirectoryHardened(m_dataDir, false, false, nullptr);
-            setServiceSelfDefenseLock(false, nullptr);
+            setServiceSelfDefenseLock(false, nullptr, false);
 
             // Instruct any open ZeroPUPUI tray instance to release slint_cpp.dll and exit cleanly
             // unless caller explicitly asked to keep UI open (e.g. user clicked Stop Service in UI).
@@ -597,12 +832,35 @@ private:
             return res;
         }
 
+        if (method == "security.stopService") {
+            if (!verifyChallengeTicketOrReject(params, "stop_service", method, caller, errCode, errMsg)) {
+                return minijson::Value::object();
+            }
+            logInfo("GuardDaemon", "Authorized service stop granted by verified user; shutting down cleanly");
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_maintenanceUnlocked = true;
+                m_maintenanceUnlockUntilTick = 0;
+            }
+            applySelfDefense();
+            if (isRunningFromProgramFiles()) {
+                SelfDefense::setDirectoryHardened(m_installDir, false, true, nullptr);
+            }
+            SelfDefense::setDirectoryHardened(m_dataDir, false, false, nullptr);
+            setServiceSelfDefenseLock(false, nullptr, false);
+            m_shutdownRequested.store(true);
+
+            minijson::Value res = minijson::Value::object();
+            res.set("ok", true);
+            return res;
+        }
+
         if (method == "security.setSelfDefense") {
             const bool en = params.get("enabled").asBool(true);
-            if (m_serviceMode && !en && !callerIsAdmin) {
-                errCode = -32001;
-                errMsg = "Administrator privileges required to disable Self-Defense";
-                return minijson::Value::object();
+            if (!en) {
+                if (!verifyChallengeTicketOrReject(params, "disable_self_defense", method, caller, errCode, errMsg)) {
+                    return minijson::Value::object();
+                }
             }
             {
                 std::lock_guard<std::mutex> iLock(m_integrityOpMutex);
@@ -610,6 +868,7 @@ private:
                     std::lock_guard<std::mutex> lock(m_mutex);
                     m_config.selfDefenseEnabled = en;
                     m_maintenanceUnlocked = false;
+                    m_maintenanceUnlockUntilTick = 0;
                     saveConfigLocked();
                 }
                 m_integrity.refreshSeal("guard_config.json");
@@ -635,6 +894,17 @@ private:
         }
 
         if (method == "guard.setConfig") {
+            const bool weakening =
+                    (params.contains("protection_enabled") && !params.get("protection_enabled").asBool(true))
+                    || (params.contains("fs_monitor_enabled") && !params.get("fs_monitor_enabled").asBool(true))
+                    || (params.contains("proc_monitor_enabled") && !params.get("proc_monitor_enabled").asBool(true))
+                    || (params.contains("reg_monitor_enabled") && !params.get("reg_monitor_enabled").asBool(true))
+                    || (params.contains("pause_minutes") && params.get("pause_minutes").asInt(0) > 0);
+            if (weakening) {
+                if (!verifyChallengeTicketOrReject(params, "weaken_guard", method, caller, errCode, errMsg)) {
+                    return minijson::Value::object();
+                }
+            }
             {
                 std::lock_guard<std::mutex> iLock(m_integrityOpMutex);
                 {
@@ -694,6 +964,11 @@ private:
         if (method == "guard.resolveAlert") {
             const std::string alertId = params.get("alert_id").asString();
             const std::string action = params.get("action").asString();
+            if (action == "allowlist") {
+                if (!verifyChallengeTicketOrReject(params, "allowlist_add", method, caller, errCode, errMsg)) {
+                    return minijson::Value::object();
+                }
+            }
             GuardEvent ev;
             bool found = false;
             {
@@ -857,6 +1132,11 @@ private:
         if (method == "quarantine.restore") {
             const std::string id = params.get("id").asString();
             const bool alsoAllow = params.get("also_allowlist").asBool(false);
+            if (alsoAllow) {
+                if (!verifyChallengeTicketOrReject(params, "allowlist_add", method, caller, errCode, errMsg)) {
+                    return minijson::Value::object();
+                }
+            }
             QuarantineEntry restored;
             std::string err;
             if (!m_quarantine.restore(id, err, &restored)) {
@@ -907,6 +1187,9 @@ private:
         }
 
         if (method == "allowlist.add") {
+            if (!verifyChallengeTicketOrReject(params, "allowlist_add", method, caller, errCode, errMsg)) {
+                return minijson::Value::object();
+            }
             const std::string type = params.get("type").asString("path");
             const std::string val = params.get("value").asString();
             const std::string note = params.get("note").asString();
@@ -980,8 +1263,13 @@ private:
         }
 
         if (method == "engines.setEnabled") {
-            bool ok = m_engines.setEngineEnabled(
-                    params.get("id").asString(), params.get("enabled").asBool(true));
+            const bool en = params.get("enabled").asBool(true);
+            if (!en) {
+                if (!verifyChallengeTicketOrReject(params, "weaken_guard", method, caller, errCode, errMsg)) {
+                    return minijson::Value::object();
+                }
+            }
+            bool ok = m_engines.setEngineEnabled(params.get("id").asString(), en);
             minijson::Value res = minijson::Value::object();
             res.set("ok", ok);
             return res;
@@ -994,11 +1282,13 @@ private:
 
     bool m_serviceMode = false;
     bool m_maintenanceUnlocked = false;
+    uint64_t m_maintenanceUnlockUntilTick = 0;
     std::wstring m_installDir;
     std::wstring m_dataDir;
     std::wstring m_rulesDir;
     std::wstring m_configPath;
     std::wstring m_allowlistPath;
+    std::wstring m_tamperAuthPath;
 
     RuleStore m_rules;
     Allowlist m_allowlist;
@@ -1007,6 +1297,7 @@ private:
     ScanManager m_scanner;
     Cleaner m_cleaner;
     IntegrityGuard m_integrity;
+    TamperAuth m_tamperAuth;
     FsMonitor m_fsMonitor;
     ProcMonitor m_procMonitor;
     RegistryMonitor m_regMonitor;
@@ -1040,67 +1331,140 @@ void requestTrayUiGracefulExit()
     }
 }
 
-int runPrepareMaintenance(bool closeUi = true)
+bool callGuardPipeOnce(const std::string &method, const minijson::Value &params,
+        minijson::Value &outResult, std::string &outError)
 {
-    // 1. Ask running LocalSystem service to unlock its own DACL, Service DACL, NTFS ACLs,
-    //    and optionally ask ZeroPUPUI.exe to exit gracefully (for Inno Setup upgrade/uninstall).
-    //    Uses FILE_FLAG_OVERLAPPED with a 3-second timeout so maintenance can NEVER hang!
-    HANDLE hPipe = CreateFileW(kPipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED, nullptr);
-    if (hPipe != INVALID_HANDLE_VALUE) {
-        minijson::Value params = minijson::Value::object();
-        if (!closeUi) {
-            params.set("keep_ui", true);
-        }
-        auto req = makeRpcRequest(1, "security.prepareMaintenance", params);
-        if (writePipeFrameOverlapped(hPipe, req.dump(), 3000)) {
-            std::string reply;
-            readPipeFrameOverlapped(hPipe, reply, 3000);
-        }
-        CloseHandle(hPipe);
-        Sleep(250);
-    }
-
-    // 2. Signal ZeroPUPUI tray window directly when closing UI for upgrade/uninstall
-    if (closeUi) {
-        requestTrayUiGracefulExit();
-    }
-
-    // 3. Fallback local unlock (with SeTakeOwnershipPrivilege takeover) in case the service
-    //    was already stopped/crashed while DACLs/ACLs were locked.
-    setServiceSelfDefenseLock(false, nullptr);
-    if (isRunningFromProgramFiles()) {
-        SelfDefense::setDirectoryHardened(getExecutableDir(), false, true, nullptr);
-    }
-    SelfDefense::setDirectoryHardened(getDataDir(), false, false, nullptr);
-    return 0;
-}
-
-int runDisableSelfDefense()
-{
-    // Invoked via UAC (runas) from non-elevated ZeroPUPUI when user explicitly toggles
-    // Self-Defense OFF. Connects to LocalSystem pipe as elevated Administrator so
-    // callerIsAdmin verification succeeds without weakening the RPC privilege boundary.
     HANDLE hPipe = CreateFileW(kPipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
             FILE_FLAG_OVERLAPPED, nullptr);
     if (hPipe == INVALID_HANDLE_VALUE) {
-        return 1;
+        outError = "ZeroPUPGuardSvc pipe unavailable";
+        return false;
     }
-    minijson::Value params = minijson::Value::object();
-    params.set("enabled", false);
-    auto req = makeRpcRequest(1, "security.setSelfDefense", params);
+    auto req = makeRpcRequest(1, method, params);
     bool ok = false;
     if (writePipeFrameOverlapped(hPipe, req.dump(), 3000)) {
         std::string reply;
         if (readPipeFrameOverlapped(hPipe, reply, 3000)) {
             minijson::Value rv;
-            if (minijson::parse(reply, rv) && rv.isObject() && !rv.contains("error")) {
-                ok = rv.get("result").get("ok").asBool(false);
+            if (minijson::parse(reply, rv) && rv.isObject()) {
+                if (rv.contains("error")) {
+                    outError = rv.get("error").get("message").asString("RPC rejected");
+                } else {
+                    outResult = rv.get("result");
+                    ok = true;
+                }
+            } else {
+                outError = "Malformed RPC reply";
             }
+        } else {
+            outError = "Timed out reading RPC reply";
         }
+    } else {
+        outError = "Timed out writing RPC request";
     }
     CloseHandle(hPipe);
-    return ok ? 0 : 1;
+    return ok;
+}
+
+// Exit code 0 = Self-Defense is ACTIVE and locked (requires human verification).
+// Exit code 2 = Service stopped, Self-Defense OFF, or already unlocked for maintenance.
+int runCheckSelfDefense()
+{
+    if (!isServiceRunning()) {
+        return 2;
+    }
+    minijson::Value res;
+    std::string err;
+    if (!callGuardPipeOnce("status.get", minijson::Value::object(), res, err)) {
+        return 2;
+    }
+    const bool active = res.get("self_defense_enabled").asBool(false)
+            && !res.get("maintenance_unlocked").asBool(false);
+    return active ? 0 : 2;
+}
+
+int runPrepareMaintenance(bool closeUi = true, const std::string &ticket = {})
+{
+    if (isServiceRunning()) {
+        minijson::Value params = minijson::Value::object();
+        if (!closeUi) {
+            params.set("keep_ui", true);
+        }
+        if (!ticket.empty()) {
+            params.set("auth_ticket", ticket);
+        }
+        minijson::Value res;
+        std::string err;
+        if (!callGuardPipeOnce("security.prepareMaintenance", params, res, err)) {
+            std::cerr << "Maintenance unlock rejected: " << err << "\n";
+            return 1;
+        }
+        Sleep(250);
+    }
+
+    if (closeUi) {
+        requestTrayUiGracefulExit();
+    }
+    return 0;
+}
+
+int runDisableSelfDefense(const std::string &ticket)
+{
+    minijson::Value params = minijson::Value::object();
+    params.set("enabled", false);
+    if (!ticket.empty()) {
+        params.set("auth_ticket", ticket);
+    }
+    minijson::Value res;
+    std::string err;
+    if (!callGuardPipeOnce("security.setSelfDefense", params, res, err)) {
+        std::cerr << "Disable Self-Defense rejected: " << err << "\n";
+        return 1;
+    }
+    return res.get("ok").asBool(false) ? 0 : 1;
+}
+
+int runSafeModeReset()
+{
+    if (!TamperAuth::isWindowsSafeMode()) {
+        std::cerr << "Refused: --safe-mode-reset is ONLY permitted when Windows is booted in Safe Mode (SM_CLEANBOOT != 0).\n";
+        return 1;
+    }
+    if (!isProcessElevated()) {
+        std::cerr << "Administrator privileges required for Safe Mode emergency reset.\n";
+        return 1;
+    }
+
+    std::string err;
+    setServiceSelfDefenseLock(false, &err, /*allowEmergencyTakeOwnership=*/true);
+    if (isRunningFromProgramFiles()) {
+        SelfDefense::setDirectoryHardened(getExecutableDir(), false, true, nullptr);
+    }
+    const std::wstring dataDir = getDataDir();
+    SelfDefense::setDirectoryHardened(dataDir, false, false, nullptr);
+
+    // Clear Tamper PIN
+    const std::wstring authPath = (std::filesystem::path(dataDir) / L"tamper_auth.json").wstring();
+    writeFileUtf8Atomic(authPath, "{\n  \"version\": 1,\n  \"enabled\": false\n}\n");
+
+    // Disable Self-Defense in guard_config.json so normal boot starts unlocked for recovery
+    const std::wstring cfgPath = (std::filesystem::path(dataDir) / L"guard_config.json").wstring();
+    std::string cfgText;
+    minijson::Value cfg = minijson::Value::object();
+    if (readFileUtf8(cfgPath, cfgText)) {
+        minijson::Value parsed;
+        if (minijson::parse(cfgText, parsed) && parsed.isObject()) {
+            cfg = std::move(parsed);
+        }
+    }
+    cfg.set("self_defense_enabled", false);
+    writeFileUtf8Atomic(cfgPath, cfg.dump());
+
+    std::cout << "ZeroPUP Safe Mode emergency reset completed:\n"
+              << "  - Tamper PIN cleared\n"
+              << "  - Self-Defense set to OFF\n"
+              << "  - Service DACL and directory NTFS ACLs unlocked\n";
+    return 0;
 }
 
 int runCliQuickScan()
@@ -1159,6 +1523,9 @@ int wmain(int argc, wchar_t *argv[])
     bool stopSvc = false;
     bool prepareMaint = false;
     bool disableSelfDef = false;
+    bool checkSelfDef = false;
+    bool safeModeReset = false;
+    std::string cliTicket;
 
     for (int i = 1; i < argc; ++i) {
         std::wstring arg(argv[i]);
@@ -1171,16 +1538,27 @@ int wmain(int argc, wchar_t *argv[])
         else if (arg == L"--stop-service") stopSvc = true;
         else if (arg == L"--prepare-maintenance") prepareMaint = true;
         else if (arg == L"--disable-self-defense") disableSelfDef = true;
+        else if (arg == L"--check-self-defense") checkSelfDef = true;
+        else if (arg == L"--safe-mode-reset") safeModeReset = true;
+        else if (arg == L"--ticket" && i + 1 < argc) {
+            cliTicket = zeropup::wideToUtf8(argv[++i]);
+        }
     }
 
     if (cliScan) {
         return zeropup::runCliQuickScan();
     }
+    if (checkSelfDef) {
+        return zeropup::runCheckSelfDefense();
+    }
+    if (safeModeReset) {
+        return zeropup::runSafeModeReset();
+    }
     if (prepareMaint) {
-        return zeropup::runPrepareMaintenance();
+        return zeropup::runPrepareMaintenance(true, cliTicket);
     }
     if (disableSelfDef) {
-        return zeropup::runDisableSelfDefense();
+        return zeropup::runDisableSelfDefense(cliTicket);
     }
 
     std::string err;
@@ -1194,17 +1572,21 @@ int wmain(int argc, wchar_t *argv[])
         return 0;
     }
     if (uninstallSvc) {
-        zeropup::runPrepareMaintenance();
-        const bool ok = zeropup::uninstallWindowsService(err);
-        // Re-unlock directories after service has fully stopped so no final writes remain locked
-        if (zeropup::isRunningFromProgramFiles()) {
-            zeropup::SelfDefense::setDirectoryHardened(zeropup::getExecutableDir(), false, true, nullptr);
+        if (zeropup::isServiceRunning()) {
+            if (zeropup::runPrepareMaintenance(true, cliTicket) != 0) {
+                std::cerr << "Uninstall blocked: Self-Defense requires interactive verification first.\n";
+                return 1;
+            }
         }
-        zeropup::SelfDefense::setDirectoryHardened(zeropup::getDataDir(), false, false, nullptr);
+        const bool ok = zeropup::uninstallWindowsService(err);
         if (!ok) {
             std::cerr << "Uninstall failed: " << err << "\n";
             return 1;
         }
+        if (zeropup::isRunningFromProgramFiles()) {
+            zeropup::SelfDefense::setDirectoryHardened(zeropup::getExecutableDir(), false, true, nullptr);
+        }
+        zeropup::SelfDefense::setDirectoryHardened(zeropup::getDataDir(), false, false, nullptr);
         return 0;
     }
     if (startSvc) {
@@ -1220,16 +1602,21 @@ int wmain(int argc, wchar_t *argv[])
         return 0;
     }
     if (stopSvc) {
-        zeropup::runPrepareMaintenance(false);
-        const bool ok = zeropup::stopWindowsService(err);
-        if (zeropup::isRunningFromProgramFiles()) {
-            zeropup::SelfDefense::setDirectoryHardened(zeropup::getExecutableDir(), false, true, nullptr);
+        if (zeropup::isServiceRunning()) {
+            if (zeropup::runPrepareMaintenance(false, cliTicket) != 0) {
+                std::cerr << "Stop service blocked: Self-Defense requires interactive verification first.\n";
+                return 1;
+            }
         }
-        zeropup::SelfDefense::setDirectoryHardened(zeropup::getDataDir(), false, false, nullptr);
+        const bool ok = zeropup::stopWindowsService(err);
         if (!ok) {
             std::cerr << "Stop service failed: " << err << "\n";
             return 1;
         }
+        if (zeropup::isRunningFromProgramFiles()) {
+            zeropup::SelfDefense::setDirectoryHardened(zeropup::getExecutableDir(), false, true, nullptr);
+        }
+        zeropup::SelfDefense::setDirectoryHardened(zeropup::getDataDir(), false, false, nullptr);
         return 0;
     }
 

@@ -1,6 +1,8 @@
 #include "guard/rpc_server.h"
 #include "common/ipc_protocol.h"
 #include "common/logger.h"
+#include "common/paths.h"
+#include "common/sha256.h"
 
 #include <sddl.h>
 
@@ -74,7 +76,66 @@ bool checkPipeClientIsAdmin(HANDLE hPipe)
     return isAdmin;
 }
 
+std::wstring queryProcessImagePathByPid(DWORD pid)
+{
+    if (pid == 0) return {};
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) return {};
+    std::wstring buf(1024, L'\0');
+    DWORD len = static_cast<DWORD>(buf.size());
+    std::wstring out;
+    if (QueryFullProcessImageNameW(hProc, 0, buf.data(), &len) && len > 0) {
+        buf.resize(len);
+        out = normalizePath(buf);
+    }
+    CloseHandle(hProc);
+    return out;
+}
+
 } // namespace
+
+RpcCallerIdentity RpcServer::inspectPipeCaller(HANDLE hPipe, const TrustedClientBaseline &baseline)
+{
+    RpcCallerIdentity id;
+    ULONG clientPid = 0;
+    if (GetNamedPipeClientProcessId(hPipe, &clientPid) && clientPid != 0) {
+        id.pid = static_cast<DWORD>(clientPid);
+        DWORD sid = 0;
+        if (ProcessIdToSessionId(id.pid, &sid)) {
+            id.sessionId = sid;
+        }
+        id.imagePath = queryProcessImagePathByPid(id.pid);
+        if (!id.imagePath.empty()) {
+            id.imageSha256 = sha256File(id.imagePath);
+        }
+    }
+    id.isAdmin = checkPipeClientIsAdmin(hPipe);
+
+    const std::wstring lowerImg = toLowerWide(id.imagePath);
+    const std::string lowerHash = toLowerAscii(id.imageSha256);
+
+    if (!baseline.expectedUiPath.empty() && !baseline.expectedUiSha256.empty()
+            && !lowerImg.empty() && !lowerHash.empty()) {
+        if (lowerImg == toLowerWide(baseline.expectedUiPath)
+                && lowerHash == toLowerAscii(baseline.expectedUiSha256)) {
+            id.isTrustedUi = true;
+        }
+    }
+    if (!baseline.expectedGuardPath.empty() && !baseline.expectedGuardSha256.empty()
+            && !lowerImg.empty() && !lowerHash.empty()) {
+        if (lowerImg == toLowerWide(baseline.expectedGuardPath)
+                && lowerHash == toLowerAscii(baseline.expectedGuardSha256)) {
+            id.isTrustedGuard = true;
+        }
+    }
+    return id;
+}
+
+void RpcServer::setTrustedBaseline(const TrustedClientBaseline &baseline)
+{
+    std::lock_guard<std::mutex> lock(m_baselineMutex);
+    m_baseline = baseline;
+}
 
 RpcServer::~RpcServer()
 {
@@ -222,16 +283,21 @@ void RpcServer::acceptLoop()
 void RpcServer::handleClient(std::shared_ptr<ClientSession> session)
 {
     std::string raw;
-    bool checkedAdmin = false;
-    bool callerIsAdmin = false;
+    bool checkedCaller = false;
+    RpcCallerIdentity caller;
 
     while (m_running.load() && session->alive.load()) {
         if (!readPipeFrameOverlapped(session->pipe, raw, INFINITE)) {
             break;
         }
-        if (!checkedAdmin) {
-            callerIsAdmin = checkPipeClientIsAdmin(session->pipe);
-            checkedAdmin = true;
+        if (!checkedCaller) {
+            TrustedClientBaseline baseCopy;
+            {
+                std::lock_guard<std::mutex> bl(m_baselineMutex);
+                baseCopy = m_baseline;
+            }
+            caller = inspectPipeCaller(session->pipe, baseCopy);
+            checkedCaller = true;
         }
 
         minijson::Value req;
@@ -246,7 +312,7 @@ void RpcServer::handleClient(std::shared_ptr<ClientSession> session)
         std::string errMsg;
         minijson::Value res = minijson::Value::object();
         if (m_handler) {
-            res = m_handler(method, params, callerIsAdmin, errCode, errMsg);
+            res = m_handler(method, params, caller, errCode, errMsg);
         } else {
             errCode = -32601;
             errMsg = "No handler registered";

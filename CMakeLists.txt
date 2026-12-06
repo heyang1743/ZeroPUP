@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(ZeroPUP VERSION 1.1.4 LANGUAGES CXX)
+project(ZeroPUP VERSION 1.1.5 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -71,6 +71,8 @@ add_library(zeropup_core STATIC
     src/core/security/integrity_guard.cpp
     src/core/security/system_hardening.h
     src/core/security/system_hardening.cpp
+    src/core/security/tamper_auth.h
+    src/core/security/tamper_auth.cpp
 )
 target_include_directories(zeropup_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(zeropup_core PUBLIC
@@ -146,6 +148,8 @@ if (ZEROPUP_BUILD_TESTS)
         tests/test_main.cpp
         src/guard/registry_monitor.h
         src/guard/registry_monitor.cpp
+        src/guard/rpc_server.h
+        src/guard/rpc_server.cpp
     )
     target_link_libraries(zeropup_tests PRIVATE zeropup_core zeropup_common)
     target_compile_definitions(zeropup_tests PRIVATE ZEROPUP_SOURCE_RULES_DIR=L"${CMAKE_CURRENT_SOURCE_DIR}/rules")

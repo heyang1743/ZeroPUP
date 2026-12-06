@@ -2,7 +2,7 @@
 ; Installer-only architecture: installs to Program Files\ZeroPUP + LocalSystem ZeroPUPGuardSvc + ProgramData\ZeroPUP
 
 #ifndef APP_VERSION
-  #define APP_VERSION "1.1.4"
+  #define APP_VERSION "1.1.5"
 #endif
 
 #ifndef BUILD_DIR
@@ -68,6 +68,10 @@ zh_CN.LaunchUI=立即打开 ZeroPUP 主界面
 en.LaunchUI=Launch ZeroPUP now
 zh_CN.AskDeleteData=是否同时删除 C:\ProgramData\ZeroPUP 下的日志、白名单与隔离区文件？%n%n如果您隔离过可能误报的文件，建议点击「否」保留数据。
 en.AskDeleteData=Do you also want to delete logs, allowlist, and quarantined files under C:\ProgramData\ZeroPUP?%n%nClick No if you wish to keep your quarantine vault and settings.
+zh_CN.SilentBlocked=ZeroPUP 强力自保护已开启，禁止静默卸载或静默覆盖安装。请以交互模式运行并完成人机安全验证。
+en.SilentBlocked=ZeroPUP Self-Defense is active. Silent uninstall or silent overwrite is blocked. Please run interactively and complete security verification.
+zh_CN.AuthFailed=未通过 ZeroPUP 人机安全验证，已取消本次维护操作。
+en.AuthFailed=ZeroPUP security verification was cancelled or failed. Maintenance aborted.
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:TaskDesktopIcon}"
@@ -109,6 +113,63 @@ Filename: "{app}\{#APP_UI_EXE}"; Description: "{cm:LaunchUI}"; Flags: nowait pos
 Filename: "{app}\{#APP_GUARD_EXE}"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated; RunOnceId: "ZeroPUPUninstallSvc"
 
 [Code]
+function IsExistingSelfDefenseActive(const InstallDir: string): Boolean;
+var
+  GuardExe: string;
+  ResultCode: Integer;
+begin
+  Result := False;
+  GuardExe := AddBackslash(InstallDir) + '{#APP_GUARD_EXE}';
+  if FileExists(GuardExe) then
+  begin
+    // v1.1.5+ ZeroPUPGuard.exe --check-self-defense exits 0 ONLY when Self-Defense is active & locked
+    if Exec(GuardExe, '--check-self-defense', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    begin
+      Result := (ResultCode = 0);
+    end;
+  end;
+end;
+
+function AuthorizeMaintenanceIfNeeded(const InstallDir: string; const Reason: string;
+  const IsSilent: Boolean; var OutError: string): Boolean;
+var
+  UiExe: string;
+  ResultCode: Integer;
+begin
+  Result := True;
+  OutError := '';
+  if not IsExistingSelfDefenseActive(InstallDir) then
+    Exit;
+
+  // Hard-block /VERYSILENT and /SILENT uninstall or overwrite while Self-Defense is active
+  if IsSilent then
+  begin
+    OutError := ExpandConstant('{cm:SilentBlocked}');
+    Result := False;
+    Exit;
+  end;
+
+  UiExe := AddBackslash(InstallDir) + '{#APP_UI_EXE}';
+  if not FileExists(UiExe) then
+  begin
+    OutError := ExpandConstant('{cm:AuthFailed}');
+    Result := False;
+    Exit;
+  end;
+
+  // Launch standalone server-rendered 6-digit visual challenge (+ optional Tamper PIN) window
+  if Exec(UiExe, '--maintenance-auth --reason ' + Reason, InstallDir, SW_SHOWNORMAL,
+          ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+  begin
+    Result := True;
+  end
+  else
+  begin
+    OutError := ExpandConstant('{cm:AuthFailed}');
+    Result := False;
+  end;
+end;
+
 function PrepareExistingInstallationForMaintenance(const InstallDir: string): Boolean;
 var
   GuardExe: string;
@@ -128,9 +189,27 @@ begin
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  AuthErr: string;
 begin
   Result := '';
+  if not AuthorizeMaintenanceIfNeeded(ExpandConstant('{app}'), 'upgrade', WizardSilent, AuthErr) then
+  begin
+    Result := AuthErr;
+    Exit;
+  end;
   PrepareExistingInstallationForMaintenance(ExpandConstant('{app}'));
+end;
+
+function InitializeUninstall(): Boolean;
+var
+  AuthErr: string;
+begin
+  Result := AuthorizeMaintenanceIfNeeded(ExpandConstant('{app}'), 'uninstall', UninstallSilent, AuthErr);
+  if (not Result) and (not UninstallSilent) and (AuthErr <> '') then
+  begin
+    MsgBox(AuthErr, mbError, MB_OK);
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

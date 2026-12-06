@@ -14,16 +14,35 @@
 
 namespace zeropup {
 
+struct RpcCallerIdentity {
+    DWORD pid = 0;
+    DWORD sessionId = 0;
+    std::wstring imagePath;
+    std::string imageSha256;
+    bool isAdmin = false;
+    bool isTrustedUi = false;
+    bool isTrustedGuard = false;
+};
+
+struct TrustedClientBaseline {
+    std::wstring expectedUiPath;
+    std::string expectedUiSha256;
+    std::wstring expectedGuardPath;
+    std::string expectedGuardSha256;
+};
+
 class RpcServer
 {
 public:
     using Handler = std::function<minijson::Value(
-            const std::string &method, const minijson::Value &params, bool callerIsAdmin,
+            const std::string &method, const minijson::Value &params,
+            const RpcCallerIdentity &caller,
             int &outErrorCode, std::string &outErrorMsg)>;
 
     RpcServer() = default;
     ~RpcServer();
 
+    void setTrustedBaseline(const TrustedClientBaseline &baseline);
     bool start(const std::wstring &pipeName, Handler handler);
     void stop();
 
@@ -31,6 +50,9 @@ public:
     void broadcastNotification(const std::string &eventName, const minijson::Value &params);
 
     bool hasConnectedClients() const;
+
+    // Inspect a connected named-pipe client (must be called after at least 1 byte has been read).
+    static RpcCallerIdentity inspectPipeCaller(HANDLE hPipe, const TrustedClientBaseline &baseline);
 
 private:
     struct ClientSession {
@@ -44,6 +66,8 @@ private:
 
     std::wstring m_pipeName;
     Handler m_handler;
+    mutable std::mutex m_baselineMutex;
+    TrustedClientBaseline m_baseline;
     std::atomic<bool> m_running { false };
     std::thread m_acceptThread;
 

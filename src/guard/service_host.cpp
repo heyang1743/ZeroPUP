@@ -191,7 +191,7 @@ bool isServiceRunning()
     return running;
 }
 
-bool setServiceSelfDefenseLock(bool locked, std::string *outError)
+bool setServiceSelfDefenseLock(bool locked, std::string *outError, bool allowEmergencyTakeOwnership)
 {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) {
@@ -200,9 +200,9 @@ bool setServiceSelfDefenseLock(bool locked, std::string *outError)
     }
 
     SC_HANDLE svc = OpenServiceW(scm, kServiceName, READ_CONTROL | WRITE_DAC);
-    if (!svc && !locked && GetLastError() == ERROR_ACCESS_DENIED) {
-        // Emergency offline/Safe-Mode recovery: take ownership as Administrator via SeTakeOwnershipPrivilege
-        // so a crashed or stopped locked service can never permanently brick uninstallation.
+    if (!svc && !locked && allowEmergencyTakeOwnership && GetLastError() == ERROR_ACCESS_DENIED) {
+        // Emergency Safe-Mode physical recovery ONLY: take ownership as Administrator via SeTakeOwnershipPrivilege
+        // so a forgotten PIN or crashed locked service can never permanently brick uninstallation.
         if (takeServiceOwnershipForAdmins(scm)) {
             svc = OpenServiceW(scm, kServiceName, READ_CONTROL | WRITE_DAC);
         }
@@ -300,7 +300,7 @@ bool installWindowsService(const std::wstring &exePath, std::string &outError)
 
 bool uninstallWindowsService(std::string &outError)
 {
-    setServiceSelfDefenseLock(false, nullptr);
+    setServiceSelfDefenseLock(false, nullptr, false);
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) {
         outError = "Administrator privileges required";
@@ -308,8 +308,13 @@ bool uninstallWindowsService(std::string &outError)
     }
     SC_HANDLE svc = OpenServiceW(scm, kServiceName, SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE);
     if (!svc) {
+        DWORD openErr = GetLastError();
         CloseServiceHandle(scm);
-        return true;
+        if (openErr == ERROR_SERVICE_DOES_NOT_EXIST) {
+            return true;
+        }
+        outError = "OpenServiceW(DELETE) denied or failed (error " + std::to_string(openErr) + ")";
+        return false;
     }
     SERVICE_STATUS st {};
     ControlService(svc, SERVICE_CONTROL_STOP, &st);
@@ -353,7 +358,7 @@ bool startWindowsService(std::string &outError)
 
 bool stopWindowsService(std::string &outError)
 {
-    setServiceSelfDefenseLock(false, nullptr);
+    setServiceSelfDefenseLock(false, nullptr, false);
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) {
         outError = "Administrator privileges required";
@@ -367,7 +372,7 @@ bool stopWindowsService(std::string &outError)
             return true;
         }
         if (openErr == ERROR_ACCESS_DENIED) {
-            setServiceSelfDefenseLock(false, nullptr);
+            setServiceSelfDefenseLock(false, nullptr, false);
             svc = OpenServiceW(scm, kServiceName, SERVICE_STOP | SERVICE_QUERY_STATUS);
             openErr = GetLastError();
         }

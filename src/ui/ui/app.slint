@@ -15,6 +15,7 @@ import { QuarantinePage } from "pages/quarantine.slint";
 import { SettingsPage } from "pages/settings.slint";
 import { AlertDialog } from "dialogs/alert_dialog.slint";
 import { ConfirmDialog } from "dialogs/confirm_dialog.slint";
+import { AuthChallengeDialog, AuthChallengePanel } from "dialogs/auth_dialog.slint";
 
 export { Theme, I18n, ScanHitItem, GuardEventItem, QuarantineRowItem, AllowlistRowItem, EngineRowItem, TamperEventItem }
 
@@ -57,7 +58,7 @@ export component AppWindow inherits Window {
     in-out property <bool> is-maximized: false;
     in-out property <int> active-page: 0;
     in-out property <bool> sidebar-collapsed: false;
-    in property <string> app-version: "1.1.4";
+    in property <string> app-version: "1.1.5";
     in property <bool> connected: false;
     in property <bool> service-installed: false;
     in property <bool> service-running: false;
@@ -81,6 +82,7 @@ export component AppWindow inherits Window {
     in property <bool> hvci-enabled: false;
     in property <bool> secure-boot-enabled: false;
     in property <bool> ucpd-enabled: false;
+    in property <bool> pin-configured: false;
     in property <int> paused-minutes-left: 0;
     in property <int> pup-rules-count: 0;
     in property <int> trusted-signers-count: 0;
@@ -132,6 +134,20 @@ export component AppWindow inherits Window {
     in-out property <string> confirm-label: "";
     in-out property <bool> confirm-danger: true;
 
+    // Modal: Zero-Trust Security Challenge / Tamper PIN Dialog
+    in-out property <bool> show-auth-dialog: false;
+    in property <string> auth-mode: "challenge";
+    in property <string> auth-title: "";
+    in property <string> auth-description: "";
+    in property <image> auth-challenge-image;
+    in property <bool> auth-pin-required: false;
+    in property <bool> auth-busy: false;
+    in-out property <string> auth-error: "";
+    in-out property <string> auth-code-input: "";
+    in-out property <string> auth-pin-input: "";
+    in-out property <string> auth-new-pin-input: "";
+    in-out property <string> auth-confirm-pin-input: "";
+
     // Callbacks
     callback window-minimize();
     callback window-toggle-maximize();
@@ -144,6 +160,12 @@ export component AppWindow inherits Window {
     callback stop-service();
     callback open-core-isolation();
     callback open-default-apps();
+    callback open-pin-manager();
+    callback auth-refresh-challenge();
+    callback auth-submit-challenge(string, string);
+    callback auth-save-pin(string, string, string);
+    callback auth-clear-pin(string, string);
+    callback auth-cancel();
 
     callback start-quick-scan();
     callback start-custom-scan(string);
@@ -640,12 +662,14 @@ export component AppWindow inherits Window {
                         hvci-enabled: root.hvci-enabled;
                         secure-boot-enabled: root.secure-boot-enabled;
                         ucpd-enabled: root.ucpd-enabled;
+                        pin-configured: root.pin-configured;
 
                         reload-rules => { root.reload-rules(); }
                         open-rules-folder => { root.open-rules-folder(); }
                         open-data-folder => { root.open-data-folder(); }
                         open-core-isolation => { root.open-core-isolation(); }
                         open-default-apps => { root.open-default-apps(); }
+                        open-pin-manager => { root.open-pin-manager(); }
                         toggle-engine(id, en) => { root.toggle-engine(id, en); }
                         toggle-self-defense(en) => { root.toggle-self-defense(en); }
                         refresh-tamper-events => { root.refresh-tamper-events(); }
@@ -762,6 +786,73 @@ export component AppWindow inherits Window {
             } else if (root.confirm-action == "delete-quarantine") {
                 root.delete-quarantine(root.confirm-target-id);
             }
+        }
+    }
+
+    if root.show-auth-dialog : AuthChallengeDialog {
+        mode: root.auth-mode;
+        title: root.auth-title;
+        description: root.auth-description;
+        challenge-image: root.auth-challenge-image;
+        pin-required: root.auth-pin-required;
+        busy: root.auth-busy;
+        error-message: root.auth-error;
+        code-input <=> root.auth-code-input;
+        pin-input <=> root.auth-pin-input;
+        new-pin-input <=> root.auth-new-pin-input;
+        confirm-pin-input <=> root.auth-confirm-pin-input;
+
+        refresh-challenge => { root.auth-refresh-challenge(); }
+        submitted(c, p) => { root.auth-submit-challenge(c, p); }
+        save-pin(c, cur, nw) => { root.auth-save-pin(c, cur, nw); }
+        clear-pin(c, cur) => { root.auth-clear-pin(c, cur); }
+        cancelled => {
+            root.show-auth-dialog = false;
+            root.modal-state-changed(false);
+            root.auth-cancel();
+        }
+    }
+}
+
+export component MaintenanceAuthWindow inherits Window {
+    title: I18n.zh ? "ZeroPUP 维护安全验证" : "ZeroPUP Maintenance Verification";
+    default-font-family: Theme.font-sans;
+    preferred-width: 492px;
+    preferred-height: 410px;
+    min-width: 460px;
+    min-height: 360px;
+    background: Theme.bg-canvas;
+
+    in property <string> auth-title: "";
+    in property <string> auth-description: "";
+    in property <image> auth-challenge-image;
+    in property <bool> auth-pin-required: false;
+    in property <bool> auth-busy: false;
+    in-out property <string> auth-error: "";
+    in-out property <string> auth-code-input: "";
+    in-out property <string> auth-pin-input: "";
+
+    callback refresh-challenge();
+    callback submitted(string, string);
+    callback cancelled();
+
+    VerticalLayout {
+        padding: 14px;
+        alignment: center;
+        AuthChallengePanel {
+            mode: "challenge";
+            title: root.auth-title;
+            description: root.auth-description;
+            challenge-image: root.auth-challenge-image;
+            pin-required: root.auth-pin-required;
+            busy: root.auth-busy;
+            error-message: root.auth-error;
+            code-input <=> root.auth-code-input;
+            pin-input <=> root.auth-pin-input;
+
+            refresh-challenge => { root.refresh-challenge(); }
+            submitted(c, p) => { root.submitted(c, p); }
+            cancelled => { root.cancelled(); }
         }
     }
 }
