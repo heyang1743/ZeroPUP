@@ -21,6 +21,7 @@
 
 #include <windows.h>
 #include <aclapi.h>
+#include <sddl.h>
 
 #include <atomic>
 #include <cassert>
@@ -176,6 +177,66 @@ void testIpcFrameRoundtrip()
     CloseHandle(wPipe);
 }
 
+bool isCurrentTokenLocalSystem()
+{
+    HANDLE hToken = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken)) {
+        return false;
+    }
+    DWORD sz = 0;
+    GetTokenInformation(hToken, TokenUser, nullptr, 0, &sz);
+    std::vector<BYTE> buf(sz);
+    bool isSystem = false;
+    if (sz > 0 && GetTokenInformation(hToken, TokenUser, buf.data(), sz, &sz)) {
+        auto *tu = reinterpret_cast<const TOKEN_USER *>(buf.data());
+        isSystem = IsWellKnownSid(tu->User.Sid, WinLocalSystemSid) != FALSE;
+    }
+    CloseHandle(hToken);
+    return isSystem;
+}
+
+class ScopedDisableSeDebugPrivilege {
+public:
+    ScopedDisableSeDebugPrivilege()
+    {
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hToken_)) {
+            return;
+        }
+        LUID luid {};
+        if (!LookupPrivilegeValueW(nullptr, SE_DEBUG_NAME, &luid)) {
+            return;
+        }
+        TOKEN_PRIVILEGES tp {};
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Luid = luid;
+        tp.Privileges[0].Attributes = 0; // disable (do not remove)
+        DWORD retLen = 0;
+        if (AdjustTokenPrivileges(hToken_, FALSE, &tp, sizeof(prev_), &prev_, &retLen)
+                && GetLastError() == ERROR_SUCCESS
+                && prev_.PrivilegeCount == 1
+                && (prev_.Privileges[0].Attributes & SE_PRIVILEGE_ENABLED) != 0) {
+            hadEnabled_ = true;
+        }
+    }
+
+    ~ScopedDisableSeDebugPrivilege()
+    {
+        if (hToken_) {
+            if (hadEnabled_) {
+                AdjustTokenPrivileges(hToken_, FALSE, &prev_, 0, nullptr, nullptr);
+            }
+            CloseHandle(hToken_);
+        }
+    }
+
+    bool hadEnabled() const { return hadEnabled_; }
+
+private:
+    HANDLE hToken_ = nullptr;
+    TOKEN_PRIVILEGES prev_ {};
+    bool hadEnabled_ = false;
+};
+
 void testSelfDefenseDacl()
 {
     std::string err;
@@ -183,18 +244,48 @@ void testSelfDefenseDacl()
             "SelfDefense::setProcessProtected(true) succeeded [" + err + "]");
     expect(SelfDefense::isProcessDaclProtected(), "Process DACL flag reports active");
 
-    // Without SeDebugPrivilege, opening self with TERMINATE or SUSPEND_RESUME must be denied by kernel
-    HANDLE hTerm = OpenProcess(PROCESS_TERMINATE, FALSE, GetCurrentProcessId());
-    DWORD errTerm = GetLastError();
-    if (hTerm) CloseHandle(hTerm);
-    expect(hTerm == nullptr && errTerm == ERROR_ACCESS_DENIED,
-            "OpenProcess(PROCESS_TERMINATE) denied with ERROR_ACCESS_DENIED when DACL hardened");
+    // Verify the live kernel Process Security Descriptor directly (works regardless of token privileges)
+    PSECURITY_DESCRIPTOR liveSd = nullptr;
+    std::wstring liveSddl;
+    if (GetSecurityInfo(GetCurrentProcess(), SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION,
+                nullptr, nullptr, nullptr, nullptr, &liveSd) == ERROR_SUCCESS && liveSd) {
+        LPWSTR sddlBuf = nullptr;
+        if (ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                    liveSd, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &sddlBuf, nullptr) && sddlBuf) {
+            liveSddl = sddlBuf;
+            LocalFree(sddlBuf);
+        }
+        LocalFree(liveSd);
+    }
+    const bool sddlHardened = liveSddl.find(L"D:P") != std::wstring::npos
+            && liveSddl.find(L"0x101000;;;BA") != std::wstring::npos
+            && liveSddl.find(L"(A;;GA;;;BA)") == std::wstring::npos;
+    expect(sddlHardened, "Kernel process DACL SDDL matches hardened whitelist [" + wideToUtf8(liveSddl) + "]");
 
-    HANDLE hSusp = OpenProcess(PROCESS_SUSPEND_RESUME, FALSE, GetCurrentProcessId());
-    DWORD errSusp = GetLastError();
-    if (hSusp) CloseHandle(hSusp);
-    expect(hSusp == nullptr && errSusp == ERROR_ACCESS_DENIED,
-            "OpenProcess(PROCESS_SUSPEND_RESUME) denied with ERROR_ACCESS_DENIED when DACL hardened");
+    if (!isCurrentTokenLocalSystem()) {
+        // CI runners (e.g. GitHub Actions windows-2022) often run elevated with SeDebugPrivilege
+        // pre-enabled, which bypasses Process DACLs in nt!PsOpenProcess. Temporarily disable
+        // SeDebugPrivilege while probing kernel DACL enforcement.
+        ScopedDisableSeDebugPrivilege debugGuard;
+
+        HANDLE hTerm = OpenProcess(PROCESS_TERMINATE, FALSE, GetCurrentProcessId());
+        DWORD errTerm = GetLastError();
+        if (hTerm) CloseHandle(hTerm);
+        expect(hTerm == nullptr && errTerm == ERROR_ACCESS_DENIED,
+                "OpenProcess(PROCESS_TERMINATE) denied with ERROR_ACCESS_DENIED when DACL hardened"
+                " (err=" + std::to_string(errTerm)
+                + ", seDebugWasEnabled=" + std::string(debugGuard.hadEnabled() ? "true" : "false") + ")");
+
+        HANDLE hSusp = OpenProcess(PROCESS_SUSPEND_RESUME, FALSE, GetCurrentProcessId());
+        DWORD errSusp = GetLastError();
+        if (hSusp) CloseHandle(hSusp);
+        expect(hSusp == nullptr && errSusp == ERROR_ACCESS_DENIED,
+                "OpenProcess(PROCESS_SUSPEND_RESUME) denied with ERROR_ACCESS_DENIED when DACL hardened"
+                " (err=" + std::to_string(errSusp)
+                + ", seDebugWasEnabled=" + std::string(debugGuard.hadEnabled() ? "true" : "false") + ")");
+    } else {
+        std::cout << "[INFO] Running as LocalSystem (SY); skipping non-SYSTEM OpenProcess denial probe\n";
+    }
 
     // Non-destructive query must still work
     HANDLE hQuery = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
