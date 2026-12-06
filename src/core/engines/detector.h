@@ -15,6 +15,7 @@ struct InspectContext {
     LnkInfo lnk;
     std::string sha256;
     bool signatureTrusted = false;
+    bool isMicrosoftSigned = false;
     RuleSnapshot rules;
 };
 

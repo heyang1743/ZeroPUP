@@ -1,0 +1,143 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-06",
+  "description": "Lightweight BYOVD (Bring Your Own Vulnerable Driver) & aggressive PUP kernel driver blocklist (SHA-256 overrides WHQL/trusted signers). Hot-reloadable and sealed by IntegrityGuard.",
+  "byovd_sha256": [
+    {
+      "id": "BYOVD.MSI.RTCore64",
+      "name": "Vulnerable MSI Afterburner Driver (RTCore64.sys)",
+      "sha256": "01aa278b07b58dc46c84bd0b1b5c8e9ee4e62ea0bf7a695862444af32e87f1fd",
+      "cve": "CVE-2019-16098",
+      "severity": "high",
+      "reason": "Known vulnerable signed driver abused for arbitrary kernel memory R/W (BYOVD)"
+    },
+    {
+      "id": "BYOVD.Dell.DBUtil23",
+      "name": "Vulnerable Dell BIOS Utility Driver (DBUtil_2_3.sys)",
+      "sha256": "0296e2ce999e67c76352613a718e11516fe1b0efc3ffdb8918fc999dd76a73a5",
+      "cve": "CVE-2021-21551",
+      "severity": "high",
+      "reason": "Known vulnerable signed driver abused for kernel privilege escalation (BYOVD)"
+    },
+    {
+      "id": "BYOVD.Intel.Iqvw64e",
+      "name": "Vulnerable Intel Network Diagnostic Driver (iqvw64e.sys)",
+      "sha256": "542a0a62467c46939a07b2852725499403287833a435a2a33a10040b9115830d",
+      "cve": "CVE-2015-2291",
+      "severity": "high",
+      "reason": "Known vulnerable signed driver abused for unsigned driver mapping (BYOVD)"
+    },
+    {
+      "id": "BYOVD.Gigabyte.Gdrv",
+      "name": "Vulnerable GIGABYTE Driver (gdrv.sys)",
+      "sha256": "31f4cfb4c71da44120752721103a16512444c13c2ac2d857a7e6f13cb679b427",
+      "cve": "CVE-2018-19320",
+      "severity": "high",
+      "reason": "Known vulnerable signed driver abused to bypass Driver Signature Enforcement (BYOVD)"
+    },
+    {
+      "id": "PUP.Driver.2345.TotalMonitor.Win10x64",
+      "name": "2345 Aggressive Kernel Monitor & APC Injector (ttmtor.sys / TotalMonitor x64 WHQL)",
+      "sha256": "5d7d8f62bcf4276d3960ab45dca579b2d03f4c59ed03589b3891a34f2374f97f",
+      "cve": "PUP-2345-TTMTOR",
+      "severity": "high",
+      "reason": "2345 Ring-0 Minifilter (Altitude 370040, \\\\.\\2345Base) embedded in HaoZipMgr.dll; performs kernel APC injection, registry/file lock, and PendingFileRenameOperations interception"
+    },
+    {
+      "id": "PUP.Driver.2345.TotalMonitor.Win10x86",
+      "name": "2345 Aggressive Kernel Monitor & APC Injector (ttmtor.sys / TotalMonitor x86 WHQL)",
+      "sha256": "14870604f56ba59264ff538ab1b0f00600b918585eca352dd97544dd658bfc5f",
+      "cve": "PUP-2345-TTMTOR",
+      "severity": "high",
+      "reason": "2345 Ring-0 Minifilter (Altitude 370040, \\\\.\\2345Base) embedded in HaoZipMgr.dll (Win10/11 x86 WHQL build)"
+    },
+    {
+      "id": "PUP.Driver.2345.TotalMonitor.Win7x64",
+      "name": "2345 Aggressive Kernel Monitor & APC Injector (ttmtor.sys / TotalMonitor Win7 x64)",
+      "sha256": "af9571ac57320316e15f3469d41e097a7c69534a77ce1792f0345616c274cbd8",
+      "cve": "PUP-2345-TTMTOR",
+      "severity": "high",
+      "reason": "2345 Ring-0 Minifilter (Altitude 370040, \\\\.\\2345Base) embedded in HaoZipMgr.dll (Win7 x64 cross-signed build)"
+    },
+    {
+      "id": "PUP.Driver.2345.TotalMonitor.Win7x86",
+      "name": "2345 Aggressive Kernel Monitor & APC Injector (ttmtor.sys / TotalMonitor Win7 x86)",
+      "sha256": "26878241149979b53160bf3db97f498aee3dc38a636d388c3d4e6da3971017d4",
+      "cve": "PUP-2345-TTMTOR",
+      "severity": "high",
+      "reason": "2345 Ring-0 Minifilter (Altitude 370040, \\\\.\\2345Base) embedded in HaoZipMgr.dll (Win7 x86 cross-signed build)"
+    },
+    {
+      "id": "PUP.Driver.2345.TotalMonitor.WinXPx86",
+      "name": "2345 Aggressive Kernel Monitor & APC Injector (ttmtor.sys / TotalMonitor WinXP x86)",
+      "sha256": "fcfcf42430f0fa1a5dcde092ea804c0971e3f439df848c054438b804049bff02",
+      "cve": "PUP-2345-TTMTOR",
+      "severity": "high",
+      "reason": "2345 Ring-0 Minifilter (Altitude 370040, \\\\.\\2345Base) embedded in HaoZipMgr.dll (WinXP x86 build)"
+    },
+    {
+      "id": "BYOVD.ZeroPUPTest",
+      "name": "ZeroPUP Test BYOVD Driver Hash",
+      "sha256": "509a291ed4293015218ac89e8bfb25f1566b93e60133b2578a179f6e4668cf4b",
+      "cve": "TEST-0000",
+      "severity": "high",
+      "reason": "Built-in test SHA-256 vector for verifying BYOVD detection without real malware"
+    }
+  ],
+  "pup_driver_signers": [
+    {
+      "id": "PUP.Driver.2345",
+      "name": "2345 Aggressive Kernel / Filter Driver",
+      "match_contains": "Shanghai 2345",
+      "severity": "high",
+      "category": "driver",
+      "reason": "Known aggressive adware / homepage-hijack vendor kernel driver"
+    },
+    {
+      "id": "PUP.Driver.2345.CN",
+      "name": "2345 Aggressive Kernel / Filter Driver (CN)",
+      "match_contains": "上海二三四五",
+      "severity": "high",
+      "category": "driver",
+      "reason": "Known aggressive adware / homepage-hijack vendor kernel driver (Chinese subject CN)"
+    },
+    {
+      "id": "PUP.Driver.Wuchen",
+      "name": "2345 Affiliated Entity Kernel Driver (Wuchen)",
+      "match_contains": "上海戊晨信息科技",
+      "severity": "high",
+      "category": "driver",
+      "reason": "Affiliated entity observed inside 2345 HaoZip adware modules"
+    },
+    {
+      "id": "PUP.Driver.MiniNews",
+      "name": "MiniNews Adware Kernel Driver",
+      "match_contains": "MiniNews",
+      "severity": "high",
+      "category": "driver",
+      "reason": "Known popup adware vendor kernel driver"
+    },
+    {
+      "id": "PUP.Driver.ZeroPUPTest",
+      "name": "ZeroPUP Test PUP Driver Signer",
+      "match_contains": "ZeroPUP-Test-Driver-Signer",
+      "severity": "high",
+      "category": "test",
+      "reason": "Built-in test rule for verifying PUP driver signer matching"
+    }
+  ],
+  "suspicious_driver_names": [
+    "ttmtor",
+    "2345base",
+    "2345quanpan",
+    "servicesdri",
+    "2345netfilter",
+    "2345bd",
+    "2345protect",
+    "2345safedrv",
+    "haozipvirtualcdbus",
+    "kuaizipdrv",
+    "mininewsdrv",
+    "zeropup_test_drv"
+  ]
+}

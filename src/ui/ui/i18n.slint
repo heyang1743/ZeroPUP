@@ -11,19 +11,17 @@ export global I18n {
     // Status
     out property <string> status-protected: zh ? "防护运行中" : "Protected";
     out property <string> status-paused: zh ? "防护已暂停" : "Paused";
-    out property <string> status-disconnected: zh ? "后台未连接" : "Disconnected";
+    out property <string> status-disconnected: zh ? "服务未连接" : "Service Offline";
 
     // Common buttons
     out property <string> btn-cancel: zh ? "取消" : "Cancel";
     out property <string> btn-refresh: zh ? "刷新" : "Refresh";
-    out property <string> btn-start-portable: zh ? "启动便携后台" : "Start Portable Guard";
-    out property <string> btn-start-service: zh ? "启动系统服务" : "Start Service";
-    out property <string> btn-install-service: zh ? "安装系统服务 (UAC)" : "Install Service (UAC)";
+    out property <string> btn-start-service: zh ? "启动系统服务 (UAC)" : "Start Service (UAC)";
 
     // Banners
     out property <string> banner-disconnected: zh
-        ? "ZeroPUPGuard 后台守护进程未运行，点击右侧按钮立即启动（免安装便携模式或系统服务）。"
-        : "ZeroPUPGuard background daemon is not running. Start portable guard or install the Windows service.";
+        ? "ZeroPUPGuardSvc 系统服务当前未运行，请点击右侧按钮启动后台服务（如尚未安装，请通过官方安装包安装）。"
+        : "ZeroPUPGuardSvc Windows service is not running. Click Start Service (or run the official ZeroPUP installer).";
 
     // Alert dialog
     out property <string> alert-badge: zh ? "实时 PUP 拦截" : "REAL-TIME PUP ALERT";

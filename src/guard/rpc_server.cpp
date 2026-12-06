@@ -26,7 +26,7 @@ HANDLE createSecurePipeInstance(const std::wstring &pipeName)
 
     HANDLE hPipe = CreateNamedPipeW(
             pipeName.c_str(),
-            PIPE_ACCESS_DUPLEX,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
             64 * 1024,
@@ -38,6 +38,40 @@ HANDLE createSecurePipeInstance(const std::wstring &pipeName)
         LocalFree(sd);
     }
     return hPipe;
+}
+
+// Kernel-verified check whether the connected named-pipe client holds Administrator or SYSTEM token.
+bool checkPipeClientIsAdmin(HANDLE hPipe)
+{
+    if (!ImpersonateNamedPipeClient(hPipe)) {
+        return false;
+    }
+
+    bool isAdmin = false;
+    SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
+    PSID adminSid = nullptr;
+    if (AllocateAndInitializeSid(&ntAuth, 2, SECURITY_BUILTIN_DOMAIN_RID,
+                DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &adminSid)) {
+        BOOL member = FALSE;
+        if (CheckTokenMembership(nullptr, adminSid, &member) && member) {
+            isAdmin = true;
+        }
+        FreeSid(adminSid);
+    }
+    if (!isAdmin) {
+        PSID sysSid = nullptr;
+        if (AllocateAndInitializeSid(&ntAuth, 1, SECURITY_LOCAL_SYSTEM_RID,
+                    0, 0, 0, 0, 0, 0, 0, &sysSid)) {
+            BOOL member = FALSE;
+            if (CheckTokenMembership(nullptr, sysSid, &member) && member) {
+                isAdmin = true;
+            }
+            FreeSid(sysSid);
+        }
+    }
+
+    RevertToSelf();
+    return isAdmin;
 }
 
 } // namespace
@@ -63,7 +97,6 @@ void RpcServer::stop()
         return;
     }
 
-    // Wake ConnectNamedPipe by opening a dummy connection briefly
     HANDLE hWake = CreateFileW(m_pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
             OPEN_EXISTING, 0, nullptr);
     if (hWake != INVALID_HANDLE_VALUE) {
@@ -117,7 +150,7 @@ void RpcServer::broadcastNotification(const std::string &eventName, const minijs
         if (!c->alive.load()) continue;
         std::lock_guard<std::mutex> wl(c->writeMutex);
         if (c->pipe != INVALID_HANDLE_VALUE) {
-            if (!writePipeFrame(c->pipe, payload)) {
+            if (!writePipeFrameOverlapped(c->pipe, payload, 2000)) {
                 c->alive.store(false);
             }
         }
@@ -126,7 +159,8 @@ void RpcServer::broadcastNotification(const std::string &eventName, const minijs
 
 void RpcServer::acceptLoop()
 {
-    logInfo("RpcServer", "Listening on named pipe");
+    logInfo("RpcServer", "Listening on named pipe (full-duplex OVERLAPPED)");
+    HANDLE hConnEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     while (m_running.load()) {
         HANDLE hPipe = createSecurePipeInstance(m_pipeName);
         if (hPipe == INVALID_HANDLE_VALUE) {
@@ -134,9 +168,35 @@ void RpcServer::acceptLoop()
             continue;
         }
 
-        BOOL connected = ConnectNamedPipe(hPipe, nullptr)
-                ? TRUE
-                : (GetLastError() == ERROR_PIPE_CONNECTED);
+        BOOL connected = FALSE;
+        if (hConnEv) {
+            ResetEvent(hConnEv);
+            OVERLAPPED ov {};
+            ov.hEvent = hConnEv;
+            BOOL rc = ConnectNamedPipe(hPipe, &ov);
+            if (rc) {
+                connected = TRUE;
+            } else {
+                DWORD err = GetLastError();
+                if (err == ERROR_PIPE_CONNECTED) {
+                    connected = TRUE;
+                } else if (err == ERROR_IO_PENDING) {
+                    while (m_running.load()) {
+                        DWORD wr = WaitForSingleObject(hConnEv, 200);
+                        if (wr == WAIT_OBJECT_0) {
+                            DWORD dummy = 0;
+                            connected = GetOverlappedResult(hPipe, &ov, &dummy, FALSE);
+                            break;
+                        }
+                    }
+                    if (!m_running.load() && !connected) {
+                        CancelIoEx(hPipe, &ov);
+                        DWORD dummy = 0;
+                        GetOverlappedResult(hPipe, &ov, &dummy, TRUE);
+                    }
+                }
+            }
+        }
         if (!m_running.load()) {
             CloseHandle(hPipe);
             break;
@@ -154,15 +214,26 @@ void RpcServer::acceptLoop()
             m_clientThreads.emplace_back(&RpcServer::handleClient, this, session);
         }
     }
+    if (hConnEv) {
+        CloseHandle(hConnEv);
+    }
 }
 
 void RpcServer::handleClient(std::shared_ptr<ClientSession> session)
 {
     std::string raw;
+    bool checkedAdmin = false;
+    bool callerIsAdmin = false;
+
     while (m_running.load() && session->alive.load()) {
-        if (!readPipeFrame(session->pipe, raw)) {
+        if (!readPipeFrameOverlapped(session->pipe, raw, INFINITE)) {
             break;
         }
+        if (!checkedAdmin) {
+            callerIsAdmin = checkPipeClientIsAdmin(session->pipe);
+            checkedAdmin = true;
+        }
+
         minijson::Value req;
         if (!minijson::parse(raw, req) || !req.isObject()) {
             continue;
@@ -175,7 +246,7 @@ void RpcServer::handleClient(std::shared_ptr<ClientSession> session)
         std::string errMsg;
         minijson::Value res = minijson::Value::object();
         if (m_handler) {
-            res = m_handler(method, params, errCode, errMsg);
+            res = m_handler(method, params, callerIsAdmin, errCode, errMsg);
         } else {
             errCode = -32601;
             errMsg = "No handler registered";
@@ -186,7 +257,7 @@ void RpcServer::handleClient(std::shared_ptr<ClientSession> session)
                 : makeRpcResponse(id, std::move(res));
 
         std::lock_guard<std::mutex> wl(session->writeMutex);
-        if (!writePipeFrame(session->pipe, reply.dump())) {
+        if (!writePipeFrameOverlapped(session->pipe, reply.dump(), 3000)) {
             break;
         }
     }

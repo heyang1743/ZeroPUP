@@ -8,6 +8,7 @@
 #include <mscat.h>
 
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 namespace zeropup {
@@ -32,37 +33,106 @@ std::string certThumbprint(PCCERT_CONTEXT ctx)
     return out;
 }
 
-std::string extractSignerFromCryptMsg(HCRYPTMSG hMsg, HCERTSTORE hStore, std::string &outThumb)
+#ifndef szOID_NESTED_SIGNATURE
+#define szOID_NESTED_SIGNATURE "1.3.6.1.4.1.311.2.4.1"
+#endif
+
+void addUniqueSigner(std::vector<std::string> &allSigners, const std::string &name)
 {
-    if (!hMsg || !hStore) return {};
-    DWORD signerInfoSize = 0;
-    if (!CryptMsgGetParam(hMsg, CMSG_SIGNER_INFO_PARAM, 0, nullptr, &signerInfoSize) || signerInfoSize == 0) {
-        return {};
+    if (name.empty()) return;
+    std::string low = toLowerAscii(name);
+    for (const auto &existing : allSigners) {
+        if (toLowerAscii(existing) == low) {
+            return;
+        }
     }
-    std::vector<BYTE> buf(signerInfoSize);
-    auto *signerInfo = reinterpret_cast<CMSG_SIGNER_INFO *>(buf.data());
-    if (!CryptMsgGetParam(hMsg, CMSG_SIGNER_INFO_PARAM, 0, signerInfo, &signerInfoSize)) {
-        return {};
-    }
-    CERT_INFO ci {};
-    ci.Issuer = signerInfo->Issuer;
-    ci.SerialNumber = signerInfo->SerialNumber;
-    PCCERT_CONTEXT cert = CertFindCertificateInStore(
-            hStore, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, CERT_FIND_SUBJECT_CERT, &ci, nullptr);
-    if (!cert) {
-        return {};
-    }
-    outThumb = certThumbprint(cert);
-    wchar_t nameBuf[512] = {};
-    DWORD n = CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, nullptr, nameBuf, 512);
-    CertFreeCertificateContext(cert);
-    if (n > 1) {
-        return wideToUtf8(std::wstring(nameBuf));
-    }
-    return {};
+    allSigners.push_back(name);
 }
 
-bool extractEmbeddedSigner(const std::wstring &filePath, std::string &outSigner, std::string &outThumb)
+void collectSignersFromCryptMsg(HCRYPTMSG hMsg, HCERTSTORE hStore, std::string &outPrimarySigner,
+        std::string &outPrimaryThumb, std::vector<std::string> &outAllSigners, int depth)
+{
+    if (!hMsg || !hStore || depth > 4) return;
+
+    DWORD signerCount = 0;
+    DWORD countSize = sizeof(signerCount);
+    if (!CryptMsgGetParam(hMsg, CMSG_SIGNER_COUNT_PARAM, 0, &signerCount, &countSize) || signerCount == 0) {
+        signerCount = 1;
+    }
+
+    for (DWORD idx = 0; idx < signerCount; ++idx) {
+        DWORD signerInfoSize = 0;
+        if (!CryptMsgGetParam(hMsg, CMSG_SIGNER_INFO_PARAM, idx, nullptr, &signerInfoSize) || signerInfoSize == 0) {
+            continue;
+        }
+        std::vector<BYTE> buf(signerInfoSize);
+        auto *signerInfo = reinterpret_cast<CMSG_SIGNER_INFO *>(buf.data());
+        if (!CryptMsgGetParam(hMsg, CMSG_SIGNER_INFO_PARAM, idx, signerInfo, &signerInfoSize)) {
+            continue;
+        }
+
+        CERT_INFO ci {};
+        ci.Issuer = signerInfo->Issuer;
+        ci.SerialNumber = signerInfo->SerialNumber;
+        PCCERT_CONTEXT cert = CertFindCertificateInStore(
+                hStore, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, CERT_FIND_SUBJECT_CERT, &ci, nullptr);
+        if (cert) {
+            std::string thumb = certThumbprint(cert);
+            wchar_t nameBuf[512] = {};
+            DWORD n = CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, nullptr, nameBuf, 512);
+            CertFreeCertificateContext(cert);
+            if (n > 1) {
+                std::string name = wideToUtf8(std::wstring(nameBuf));
+                if (outPrimarySigner.empty()) {
+                    outPrimarySigner = name;
+                    outPrimaryThumb = thumb;
+                }
+                addUniqueSigner(outAllSigners, name);
+            }
+        }
+
+        // Recursively inspect nested Authenticode signatures (e.g. dual SHA-1/SHA-2 or WHQL nested cert)
+        for (DWORD a = 0; a < signerInfo->UnauthAttrs.cAttr; ++a) {
+            const CRYPT_ATTRIBUTE &attr = signerInfo->UnauthAttrs.rgAttr[a];
+            if (!attr.pszObjId || std::strcmp(attr.pszObjId, szOID_NESTED_SIGNATURE) != 0) {
+                continue;
+            }
+            for (DWORD v = 0; v < attr.cValue; ++v) {
+                CERT_BLOB blob {};
+                blob.cbData = attr.rgValue[v].cbData;
+                blob.pbData = attr.rgValue[v].pbData;
+                if (!blob.pbData || blob.cbData == 0) continue;
+
+                HCERTSTORE hNestedStore = nullptr;
+                HCRYPTMSG hNestedMsg = nullptr;
+                if (CryptQueryObject(CERT_QUERY_OBJECT_BLOB, &blob,
+                            CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED, CERT_QUERY_FORMAT_FLAG_BINARY, 0,
+                            nullptr, nullptr, nullptr, &hNestedStore, &hNestedMsg, nullptr)) {
+                    collectSignersFromCryptMsg(hNestedMsg, hNestedStore, outPrimarySigner,
+                            outPrimaryThumb, outAllSigners, depth + 1);
+                    if (hNestedMsg) CryptMsgClose(hNestedMsg);
+                    if (hNestedStore) CertCloseStore(hNestedStore, 0);
+                }
+            }
+        }
+    }
+}
+
+void finalizeSignerFlags(SignatureInfo &info)
+{
+    if (!info.signerName.empty()) {
+        addUniqueSigner(info.allSignerNames, info.signerName);
+    }
+    for (const auto &s : info.allSignerNames) {
+        std::string low = toLowerAscii(s);
+        if (low.find("microsoft windows hardware compatibility publisher") != std::string::npos) {
+            info.isWhqlThirdParty = true;
+            break;
+        }
+    }
+}
+
+bool extractEmbeddedSigner(const std::wstring &filePath, SignatureInfo &info)
 {
     HCERTSTORE hStore = nullptr;
     HCRYPTMSG hMsg = nullptr;
@@ -73,10 +143,11 @@ bool extractEmbeddedSigner(const std::wstring &filePath, std::string &outSigner,
     if (!ok) {
         return false;
     }
-    outSigner = extractSignerFromCryptMsg(hMsg, hStore, outThumb);
+    collectSignersFromCryptMsg(hMsg, hStore, info.signerName, info.thumbprint, info.allSignerNames, 0);
     if (hMsg) CryptMsgClose(hMsg);
     if (hStore) CertCloseStore(hStore, 0);
-    return !outSigner.empty();
+    finalizeSignerFlags(info);
+    return !info.signerName.empty();
 }
 
 LONG verifyEmbeddedOffline(const std::wstring &filePath)
@@ -170,12 +241,12 @@ bool verifyCatalogWithAlg(const std::wstring &filePath, HANDLE hFile, const wcha
             if (st == ERROR_SUCCESS) {
                 info.isValid = true;
                 info.statusText = "Valid (Catalog)";
-                extractEmbeddedSigner(catInfo.wszCatalogFile, info.signerName, info.thumbprint);
+                extractEmbeddedSigner(catInfo.wszCatalogFile, info);
                 valid = true;
                 break;
             }
             if (info.signerName.empty()) {
-                extractEmbeddedSigner(catInfo.wszCatalogFile, info.signerName, info.thumbprint);
+                extractEmbeddedSigner(catInfo.wszCatalogFile, info);
             }
         }
 
@@ -227,7 +298,7 @@ SignatureInfo inspectCodeSignature(const std::wstring &filePath)
     if (embeddedStatus == ERROR_SUCCESS) {
         info.isSigned = true;
         info.isValid = true;
-        extractEmbeddedSigner(filePath, info.signerName, info.thumbprint);
+        extractEmbeddedSigner(filePath, info);
         info.statusText = "Valid";
         return info;
     }
@@ -248,7 +319,7 @@ SignatureInfo inspectCodeSignature(const std::wstring &filePath)
     // Embedded signature exists but failed chain/trust check — still extract signer for PUP blacklist matching
     info.isSigned = true;
     info.isValid = false;
-    extractEmbeddedSigner(filePath, info.signerName, info.thumbprint);
+    extractEmbeddedSigner(filePath, info);
     info.statusText = "Untrusted/Invalid";
     return info;
 }

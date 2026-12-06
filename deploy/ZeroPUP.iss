@@ -1,0 +1,165 @@
+; ZeroPUP Windows x64 Installer Script (Inno Setup 6)
+; Installer-only architecture: installs to Program Files\ZeroPUP + LocalSystem ZeroPUPGuardSvc + ProgramData\ZeroPUP
+
+#ifndef APP_VERSION
+  #define APP_VERSION "1.1.4"
+#endif
+
+#ifndef BUILD_DIR
+  #define BUILD_DIR "..\build\v" + APP_VERSION + "\bin\Release"
+#endif
+
+#ifndef OUTPUT_DIR
+  #define OUTPUT_DIR "..\dist"
+#endif
+
+#ifndef OUTPUT_FILENAME
+  #define OUTPUT_FILENAME "ZeroPUP-" + APP_VERSION + "-windows-x64-setup"
+#endif
+
+#define APP_NAME "ZeroPUP"
+#define APP_PUBLISHER "ZeroPUP Open Source"
+#define APP_URL "https://github.com/heyang1743/ZeroPUP"
+#define APP_GUARD_EXE "ZeroPUPGuard.exe"
+#define APP_UI_EXE "ZeroPUPUI.exe"
+#define APP_SVC_NAME "ZeroPUPGuardSvc"
+
+[Setup]
+AppId={{8c94b2d1-6f35-4e7a-9b14-2d8a7e5c3109}
+SetupMutex=Global\ZeroPUPSetupMutex
+AppName={#APP_NAME}
+AppVersion={#APP_VERSION}
+AppVerName={#APP_NAME} {#APP_VERSION}
+VersionInfoVersion={#APP_VERSION}.0
+AppPublisher={#APP_PUBLISHER}
+AppPublisherURL={#APP_URL}
+AppSupportURL={#APP_URL}/issues
+AppUpdatesURL={#APP_URL}/releases
+DefaultDirName={autopf}\{#APP_NAME}
+DefaultGroupName={#APP_NAME}
+DisableProgramGroupPage=yes
+PrivilegesRequired=admin
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+OutputDir={#OUTPUT_DIR}
+OutputBaseFilename={#OUTPUT_FILENAME}
+SetupIconFile=..\src\ui\assets\ZeroPUP.ico
+UninstallDisplayIcon={app}\{#APP_UI_EXE}
+UninstallDisplayName={#APP_NAME}
+CloseApplications=yes
+RestartApplications=no
+Compression=lzma2/ultra64
+SolidCompression=yes
+WizardStyle=modern
+LicenseFile=..\LICENSE
+
+[Languages]
+Name: "zh_CN"; MessagesFile: "languages\ChineseSimplified.isl"
+Name: "en"; MessagesFile: "compiler:Default.isl"
+
+[CustomMessages]
+zh_CN.TaskDesktopIcon=创建桌面快捷方式
+en.TaskDesktopIcon=Create a desktop shortcut
+zh_CN.TaskAutoStartUI=开机自动启动托盘界面（后台系统服务始终开机自启）
+en.TaskAutoStartUI=Start tray UI at Windows logon (background service always starts at boot)
+zh_CN.StatusInstallSvc=正在注册并启动 ZeroPUPGuardSvc 系统服务与防篡改加固...
+en.StatusInstallSvc=Registering and starting ZeroPUPGuardSvc with self-defense hardening...
+zh_CN.LaunchUI=立即打开 ZeroPUP 主界面
+en.LaunchUI=Launch ZeroPUP now
+zh_CN.AskDeleteData=是否同时删除 C:\ProgramData\ZeroPUP 下的日志、白名单与隔离区文件？%n%n如果您隔离过可能误报的文件，建议点击「否」保留数据。
+en.AskDeleteData=Do you also want to delete logs, allowlist, and quarantined files under C:\ProgramData\ZeroPUP?%n%nClick No if you wish to keep your quarantine vault and settings.
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:TaskDesktopIcon}"
+Name: "autostartui"; Description: "{cm:TaskAutoStartUI}"
+
+[Files]
+Source: "{#BUILD_DIR}\{#APP_GUARD_EXE}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BUILD_DIR}\{#APP_UI_EXE}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BUILD_DIR}\slint_cpp.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BUILD_DIR}\vcruntime140*.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#BUILD_DIR}\msvcp140*.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#BUILD_DIR}\concrt140.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#BUILD_DIR}\rules\*"; DestDir: "{app}\rules"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\README.zh-CN.md"; DestDir: "{app}"; Flags: ignoreversion
+
+[Dirs]
+; ProgramData runtime directory — ZeroPUPGuardSvc further locks this to SYSTEM-only write on startup
+Name: "{commonappdata}\{#APP_NAME}"; Flags: uninsneveruninstall
+
+[Icons]
+Name: "{group}\{#APP_NAME}"; Filename: "{app}\{#APP_UI_EXE}"; WorkingDir: "{app}"
+Name: "{group}\{cm:UninstallProgram,{#APP_NAME}}"; Filename: "{uninstallexe}"
+Name: "{commondesktop}\{#APP_NAME}"; Filename: "{app}\{#APP_UI_EXE}"; WorkingDir: "{app}"; Tasks: desktopicon
+
+[Registry]
+; Optional logon tray UI startup (starts minimized to tray without popping up a window)
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "ZeroPUPUI"; ValueData: """{app}\{#APP_UI_EXE}"" --minimized"; Flags: uninsdeletevalue; Tasks: autostartui
+
+[Run]
+; Register LocalSystem service (configures SCM 1s/2s/5s auto-recovery & starts service;
+; service startup automatically applies Program Files & ProgramData NTFS ACL + DACL locks)
+Filename: "{app}\{#APP_GUARD_EXE}"; Parameters: "--install-service"; StatusMsg: "{cm:StatusInstallSvc}"; Flags: runhidden waituntilterminated
+Filename: "{app}\{#APP_UI_EXE}"; Description: "{cm:LaunchUI}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+
+[UninstallRun]
+; Authorized maintenance unlock + service stop/removal before Inno Setup removes {app}
+Filename: "{app}\{#APP_GUARD_EXE}"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated; RunOnceId: "ZeroPUPUninstallSvc"
+
+[Code]
+function PrepareExistingInstallationForMaintenance(const InstallDir: string): Boolean;
+var
+  GuardExe: string;
+  ResultCode: Integer;
+begin
+  Result := True;
+  GuardExe := AddBackslash(InstallDir) + '{#APP_GUARD_EXE}';
+  if FileExists(GuardExe) then
+  begin
+    // 1. Authorized maintenance unlock + graceful close of ZeroPUPUI.exe (releases slint_cpp.dll)
+    Exec(GuardExe, '--prepare-maintenance', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(300);
+    // 2. Stop ZeroPUPGuardSvc and wait until SERVICE_STOPPED + recursively unlock InstallDir/ProgramData
+    Exec(GuardExe, '--stop-service', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(300);
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  PrepareExistingInstallationForMaintenance(ExpandConstant('{app}'));
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  DataDir: string;
+  GuardExe: string;
+  ResultCode: Integer;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    GuardExe := ExpandConstant('{app}\{#APP_GUARD_EXE}');
+    if FileExists(GuardExe) then
+    begin
+      Exec(GuardExe, '--prepare-maintenance', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      Sleep(300);
+    end;
+  end
+  else if CurUninstallStep = usPostUninstall then
+  begin
+    DataDir := ExpandConstant('{commonappdata}\{#APP_NAME}');
+    if DirExists(DataDir) then
+    begin
+      if not UninstallSilent then
+      begin
+        if MsgBox(ExpandConstant('{cm:AskDeleteData}'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+        begin
+          DelTree(DataDir, True, True, True);
+        end;
+      end;
+    end;
+  end;
+end;

@@ -21,11 +21,20 @@ public:
     std::optional<QuarantineEntry> quarantineFile(
             const DetectionHit &hit, std::string &outError);
 
+    // Copy & obfuscate a readable snapshot of a locked file (before scheduling boot-time delete).
+    std::optional<QuarantineEntry> quarantineFileCopySnapshot(
+            const DetectionHit &hit, std::string &outError);
+
     // Record a repaired shortcut (without deleting the shortcut itself) so its args can be restored if needed.
     std::optional<QuarantineEntry> recordShortcutRepair(
             const DetectionHit &hit);
 
-    // Restore a quarantined file or shortcut arguments back to original location.
+    // Record a modified/deleted registry value (REG_SZ / REG_EXPAND_SZ / REG_MULTI_SZ) for 1-click restore.
+    std::optional<QuarantineEntry> recordRegistryBackup(
+            const DetectionHit &hit, const std::wstring &regKeyLocation,
+            const std::wstring &regValueName, uint32_t regValueType, const std::wstring &regData);
+
+    // Restore a quarantined file, shortcut arguments, or backed-up registry value back to original location.
     bool restore(const std::string &id, std::string &outError, QuarantineEntry *outRestored = nullptr);
 
     // Permanently delete a quarantined item from the vault.

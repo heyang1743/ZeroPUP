@@ -1,4 +1,4 @@
-name: Build, Test & Release ZeroPUP (Windows x64)
+name: Build, Test & Release ZeroPUP Installer (Windows x64)
 
 on:
   push:
@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: zeropup-ci-${{ github.ref }}
+  group: zeropup-release-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -19,12 +19,13 @@ permissions:
 
 env:
   SLINT_VERSION: '1.19.1'
+  INNO_VERSION: '6.7.3'
 
 jobs:
-  build-and-test-win64:
+  build-and-release-installer:
     runs-on: windows-2022
     steps:
-      - name: Checkout ZeroPUP (SHA-256 compatible)
+      - name: Checkout ZeroPUP (SHA-256 repo compatible)
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -36,89 +37,239 @@ jobs:
           git -c "http.extraheader=AUTHORIZATION: basic $auth" fetch --no-tags --depth=1 origin "${{ github.ref }}"
           git checkout --force FETCH_HEAD
 
-      - name: Cache Slint C++ SDK
-        id: slint-cache
-        uses: actions/cache@v4
+      - name: Setup MSVC 2022 (x64)
+        uses: ilammy/msvc-dev-cmd@v1
         with:
-          path: ${{ runner.temp }}\zp-tools\slint-sdk
-          key: zp-slint-sdk-win64-msvc-${{ env.SLINT_VERSION }}-v1
+          arch: x64
 
-      - name: Prepare Slint C++ SDK (on cache miss)
+      - name: Resolve Version & Versioned Build Directory
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $slintDir = "${{ runner.temp }}\zp-tools\slint-sdk"
+          $cmMatch = Select-String -Path 'CMakeLists.txt' -Pattern 'project\(ZeroPUP\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)'
+          if (-not $cmMatch) { throw "Failed to parse project(ZeroPUP VERSION x.y.z) from CMakeLists.txt" }
+          $cmakeVer = $cmMatch.Matches[0].Groups[1].Value
+          $ver = if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME.StartsWith('v')) {
+            $env:GITHUB_REF_NAME.Substring(1)
+          } else {
+            $cmakeVer
+          }
+          $releaseTag = "v$ver"
+          $buildDir   = "build\v$ver"
+
+          Write-Output "APP_VER=$ver"
+          Write-Output "RELEASE_TAG=$releaseTag"
+          Write-Output "BUILD_DIR=$buildDir"
+
+          "APP_VER=$ver"            | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_TAG=$releaseTag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "BUILD_DIR=$buildDir"     | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Cache Build Toolchain (Slint SDK + Inno Setup)
+        id: tools-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\zp-tools
+          key: zp-tools-win64-slint-${{ env.SLINT_VERSION }}-inno-${{ env.INNO_VERSION }}-v1
+
+      - name: Prepare Slint C++ SDK & Inno Setup (on cache miss)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $toolsRoot = "${{ runner.temp }}\zp-tools"
+          $slintDir  = Join-Path $toolsRoot 'slint-sdk'
+          $innoDir   = Join-Path $toolsRoot 'inno-setup'
+          New-Item -ItemType Directory -Force -Path $toolsRoot | Out-Null
+
+          # 1. Slint C++ SDK
           if (-not (Test-Path (Join-Path $slintDir 'lib\cmake\Slint\SlintConfig.cmake'))) {
-            New-Item -ItemType Directory -Force -Path $slintDir | Out-Null
-            $slintExe = "${{ runner.temp }}\Slint-cpp-${{ env.SLINT_VERSION }}-win64-MSVC-AMD64.exe"
             Write-Output "Downloading Slint C++ SDK ${{ env.SLINT_VERSION }}..."
+            $slintExe = "${{ runner.temp }}\Slint-cpp-${{ env.SLINT_VERSION }}-win64-MSVC-AMD64.exe"
             Invoke-WebRequest -Uri "https://github.com/slint-ui/slint/releases/download/v${{ env.SLINT_VERSION }}/Slint-cpp-${{ env.SLINT_VERSION }}-win64-MSVC-AMD64.exe" -OutFile $slintExe
             7z x $slintExe "-o$slintDir" -y | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "7z failed extracting Slint SDK" }
             Remove-Item -Force $slintExe
           }
+
+          # 2. Inno Setup 6.7.3 (SHA-256 verified)
+          if (-not (Test-Path (Join-Path $innoDir 'ISCC.exe'))) {
+            Write-Output "Downloading Inno Setup ${{ env.INNO_VERSION }}..."
+            $innoExe = "${{ runner.temp }}\innosetup-${{ env.INNO_VERSION }}.exe"
+            $expectedHash = '9C73C3BAE7ED48D44112A0F48E66742C00090BDB5BEF71D9D3C056C66E97B732'
+            Invoke-WebRequest -Uri "https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-${{ env.INNO_VERSION }}.exe" -OutFile $innoExe
+            $actualHash = (Get-FileHash $innoExe -Algorithm SHA256).Hash
+            if ($actualHash -ne $expectedHash) { throw "Inno Setup SHA256 mismatch: $actualHash" }
+            Start-Process -FilePath $innoExe -ArgumentList '/CURRENTUSER','/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOICONS',"/DIR=$innoDir" -Wait
+            Remove-Item -Force $innoExe
+          }
+
           "SLINT_SDK_DIR=$slintDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "ISCC_EXE=$(Join-Path $innoDir 'ISCC.exe')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Configure & Build ZeroPUP (Release x64)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          cmake --preset win64-msvc
+          cmake -S . -B "$env:BUILD_DIR" -G "Visual Studio 17 2022" -A x64 `
+            -DCMAKE_PREFIX_PATH="$env:SLINT_SDK_DIR" `
+            -DZEROPUP_BUILD_UI=ON `
+            -DZEROPUP_BUILD_TESTS=ON
           if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
-          cmake --build --preset win64-release --parallel
+
+          cmake --build "$env:BUILD_DIR" --config Release --parallel
           if ($LASTEXITCODE -ne 0) { throw "CMake build failed" }
 
-      - name: Run CTest Suite
+      - name: Run CTest Unit & Integration Suite
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          ctest --test-dir build\win64 -C Release --output-on-failure
+          ctest --test-dir "$env:BUILD_DIR" -C Release --output-on-failure
           if ($LASTEXITCODE -ne 0) { throw "CTest failed" }
 
-      - name: Package Portable Archive & SHA256SUMS
+      - name: Verify PE Security Mitigations (CFG & CETCOMPAT)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0,7))" }
-          $stageDir = "dist\ZeroPUP-$tag-windows-x64-portable"
-          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          $binDir = "$env:BUILD_DIR\bin\Release"
+          foreach ($exe in @("$binDir\ZeroPUPGuard.exe", "$binDir\ZeroPUPUI.exe")) {
+            Write-Output "=== Verifying $exe ==="
+            $hdr = (& dumpbin /headers $exe | Out-String)
+            foreach ($flag in @('Control Flow Guard', 'CET compatible', 'High Entropy Virtual Addresses', 'Dynamic base', 'NX compatible')) {
+              if ($hdr -notmatch [regex]::Escape($flag)) {
+                throw "Missing PE mitigation '$flag' in $exe"
+              }
+              Write-Output "  [OK] $flag"
+            }
+          }
 
-          Copy-Item "build\win64\bin\Release\ZeroPUPUI.exe" $stageDir
-          Copy-Item "build\win64\bin\Release\ZeroPUPGuard.exe" $stageDir
-          Copy-Item "build\win64\bin\Release\slint_cpp.dll" $stageDir
-          Copy-Item -Recurse "rules" (Join-Path $stageDir "rules")
-          Copy-Item "LICENSE" $stageDir
-          Copy-Item "README.md" $stageDir
-          Copy-Item "README.zh-CN.md" $stageDir
+      - name: Build Windows Installer Only (Inno Setup) & SHA256SUMS
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
 
-          $zipPath = "dist\ZeroPUP-$tag-windows-x64-portable.zip"
-          Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -Force
+          $ver = $env:APP_VER
+          $baseName = "ZeroPUP-$ver-windows-x64-setup"
+          $relBuildBin = "..\build\v$ver\bin\Release"
 
-          $hash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $(Split-Path -Leaf $zipPath)" | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding ascii
+          & $env:ISCC_EXE `
+            "/DAPP_VERSION=$ver" `
+            "/DBUILD_DIR=$relBuildBin" `
+            "/DOUTPUT_DIR=..\dist" `
+            "/DOUTPUT_FILENAME=$baseName" `
+            "deploy\ZeroPUP.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed building installer (exit $LASTEXITCODE)" }
 
-          "RELEASE_ZIP=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $setupPath = "dist\$baseName.exe"
+          if (-not (Test-Path $setupPath)) { throw "Installer not found at $setupPath" }
 
-      - name: Upload Build Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ZeroPUP-windows-x64-portable
-          path: |
-            ${{ env.RELEASE_ZIP }}
-            dist/SHA256SUMS.txt
+          $hash = (Get-FileHash $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $(Split-Path -Leaf $setupPath)" | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ascii
+          Get-Content "dist\SHA256SUMS.txt"
 
-      - name: Generate Build Provenance Attestation (on tag)
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+          "RELEASE_SETUP=$setupPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: VirusTotal Multi-Engine Security Scan Report
+        shell: pwsh
+        env:
+          VT_API_KEY: ${{ secrets.VT_API_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:APP_VER
+          $binDir = "$env:BUILD_DIR\bin\Release"
+          $targets = @(
+            @{ Label = "ZeroPUP-$ver-windows-x64-setup.exe (Windows x64 Installer)"; Path = $env:RELEASE_SETUP },
+            @{ Label = "ZeroPUPGuard.exe (LocalSystem Guard Service)"; Path = "$binDir\ZeroPUPGuard.exe" },
+            @{ Label = "ZeroPUPUI.exe (Native Slint Desktop UI)"; Path = "$binDir\ZeroPUPUI.exe" }
+          )
+
+          $md = @()
+          $md += "## ZeroPUP v$ver — Windows x64 Installer"
+          $md += ""
+          $md += "| Artifact | SHA-256 | Detection Ratio | VirusTotal |"
+          $md += "| --- | --- | :---: | --- |"
+
+          $hasKey = -not [string]::IsNullOrWhiteSpace($env:VT_API_KEY)
+          foreach ($t in $targets) {
+            $sha = (Get-FileHash $t.Path -Algorithm SHA256).Hash.ToLowerInvariant()
+            $vtUrl = "https://www.virustotal.com/gui/file/$sha"
+            $ratio = "Direct SHA-256 Verification"
+
+            if ($hasKey) {
+              $headers = @{ 'x-apikey' = $env:VT_API_KEY; 'Accept' = 'application/json' }
+              $stats = $null
+              try {
+                $resp = Invoke-RestMethod -Uri "https://www.virustotal.com/api/v3/files/$sha" -Headers $headers -Method Get -TimeoutSec 30
+                $stats = $resp.data.attributes.last_analysis_stats
+              } catch {
+                $fileLen = (Get-Item $t.Path).Length
+                if ($fileLen -le 32MB) {
+                  try {
+                    $uploadOut = & curl.exe -sS -X POST "https://www.virustotal.com/api/v3/files" `
+                      -H "x-apikey: $($env:VT_API_KEY)" `
+                      -F "file=@$($t.Path)" | ConvertFrom-Json
+                    $analysisId = $uploadOut.data.id
+                    if ($analysisId) {
+                      for ($i = 0; $i -lt 6; $i++) {
+                        Start-Sleep -Seconds 10
+                        $aResp = Invoke-RestMethod -Uri "https://www.virustotal.com/api/v3/analyses/$analysisId" -Headers $headers -Method Get -TimeoutSec 30
+                        if ($aResp.data.attributes.status -eq 'completed') {
+                          $stats = $aResp.data.attributes.stats
+                          break
+                        }
+                      }
+                    }
+                  } catch {
+                    $ratio = "Submitted (Pending)"
+                  }
+                } else {
+                  $ratio = "Check via SHA-256 Link"
+                }
+              }
+
+              if ($stats) {
+                $mal = [int]$stats.malicious
+                $susp = [int]$stats.suspicious
+                $tot = $mal + $susp + [int]$stats.harmless + [int]$stats.undetected
+                $ratio = if ($mal -eq 0 -and $susp -eq 0) { "0/$tot Clean" } else { "$mal malicious, $susp suspicious / $tot" }
+              }
+            }
+
+            $shortSha = $sha.Substring(0, 16) + "..."
+            $md += "| ``$($t.Label)`` | ``$shortSha`` | **$ratio** | [View on VirusTotal]($vtUrl) |"
+          }
+
+          $md += ""
+          $md += "> ZeroPUP is 100% open-source (MIT), pure user-mode (zero kernel drivers), compiled with MSVC `/guard:cf`, `/CETCOMPAT`, `/HIGHENTROPYVA`, `/NXCOMPAT`, and packaged exclusively as a Windows x64 Inno Setup installer."
+          $md -join "`n" | Set-Content -Encoding UTF8 'dist\VIRUSTOTAL_REPORT.md'
+          Get-Content 'dist\VIRUSTOTAL_REPORT.md'
+
+      - name: Generate GitHub Build Provenance Attestation
+        if: github.event_name != 'pull_request'
+        continue-on-error: true
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: ${{ env.RELEASE_ZIP }}
+          subject-path: ${{ env.RELEASE_SETUP }}
 
-      - name: Publish GitHub Release (on tag)
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+      - name: Upload Installer Workflow Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZeroPUP-${{ env.APP_VER }}-windows-x64-setup
+          path: |
+            ${{ env.RELEASE_SETUP }}
+            dist/SHA256SUMS.txt
+            dist/VIRUSTOTAL_REPORT.md
+
+      - name: Publish GitHub Release (Installer Only on Push / Tag / Dispatch)
+        if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: ZeroPUP ${{ env.RELEASE_TAG }} (Windows x64 Installer)
+          make_latest: true
           generate_release_notes: true
+          body_path: dist/VIRUSTOTAL_REPORT.md
           files: |
-            ${{ env.RELEASE_ZIP }}
+            ${{ env.RELEASE_SETUP }}
             dist/SHA256SUMS.txt
+            dist/VIRUSTOTAL_REPORT.md

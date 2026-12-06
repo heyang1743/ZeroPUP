@@ -44,7 +44,9 @@ export component AlertDialog inherits Rectangle {
                     if root.source != "" : PillBadge {
                         text: root.source == "proc_monitor"
                             ? (I18n.zh ? "进程守护 (已挂起)" : "Process Guard (Suspended)")
-                            : (I18n.zh ? "文件落地监控" : "File Monitor");
+                            : root.source == "registry_monitor"
+                                ? (I18n.zh ? "注册表/驱动防劫持" : "Registry/Driver Guard")
+                                : (I18n.zh ? "文件落地监控" : "File Monitor");
                         fg: Theme.warning;
                         bg: Theme.warning-soft;
                     }
@@ -153,7 +155,12 @@ export component AlertDialog inherits Rectangle {
                     success: true;
                     clicked => { root.resolve-alert(root.alert-id, "allowlist"); }
                 }
-                SoftButton {
+                if root.source == "registry_monitor" : SoftButton {
+                    text: I18n.zh ? "一键回滚并修复" : "Rollback & Repair";
+                    danger: true;
+                    clicked => { root.resolve-alert(root.alert-id, "rollback"); }
+                }
+                if root.source != "registry_monitor" : SoftButton {
                     text: I18n.alert-quarantine;
                     danger: true;
                     clicked => { root.resolve-alert(root.alert-id, "quarantine"); }

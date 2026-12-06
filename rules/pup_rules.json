@@ -1,7 +1,69 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03",
-  "description": "External PUP detection rules (signers, metadata, persistence, shortcut hijack). Hot-reloadable without recompiling.",
+  "updated_at": "2026-12-06",
+  "description": "External PUP detection rules (hashes, signers, context overrides, metadata, persistence, shortcut hijack). Enriched with verified static IOCs from 2345/HaoZip/Kean/Qnw ecosystem. Hot-reloadable without recompiling.",
+  "pup_sha256": [
+    {
+      "id": "PUP.Hash.2345.HaoZipMgr.x86",
+      "name": "2345 UPX-Packed Kernel Driver Dropper (HaoZipMgr.dll / RCMangeMonitor x86)",
+      "sha256": "537bac863153ce4f18c0c7da6e98d47af94e42f46397044697e01e6db0296f08",
+      "severity": "high",
+      "category": "rootkit",
+      "reason": "UPX-packed RCMangeMonitor x86 controller embedding 5 TotalMonitor.sys Ring-0 drivers and cloud XML injection engine"
+    },
+    {
+      "id": "PUP.Hash.2345.RCMangeMonitor.x64",
+      "name": "2345 UPX-Packed Kernel Driver Dropper (RCMangeMonitor64 x64)",
+      "sha256": "b5b38be381232481a3b5b59518b3a278d4415b2a18280f0950040db5d21a8d7e",
+      "severity": "high",
+      "category": "rootkit",
+      "reason": "UPX-packed RCMangeMonitor64 x64 controller embedding 5 TotalMonitor.sys Ring-0 drivers and cloud XML injection engine"
+    },
+    {
+      "id": "PUP.Hash.2345.HaoZipService",
+      "name": "2345 HaoZip Persistent Cloud-Push & Driver Loader Service DLL",
+      "sha256": "bc7cddf9c2055ef96ec3da51754de1d5d7cbe51aa639d6105fbefc01ea70025f",
+      "severity": "high",
+      "category": "downloader",
+      "reason": "LocalSystem service DLL that loads HaoZipMgr.dll (ExportFunc9/10) and pulls cloud tasks from keansoft.cn"
+    },
+    {
+      "id": "PUP.Hash.ZeroPUPTest",
+      "name": "ZeroPUP Test User-Mode PUP Hash",
+      "sha256": "7b2c9a6f4c1e8b3d5a0f9e2c1d4b6a8f0e3c5a7d9b1f4e6c8a0d2b4f6e8a1c3d",
+      "severity": "high",
+      "category": "test",
+      "reason": "Built-in test SHA-256 vector for verifying user-mode exact hash detection"
+    }
+  ],
+  "context_override_rules": [
+    {
+      "id": "PUP.Context.BundledSilentInstaller",
+      "name": "White-Signed Bundled Adware / Silent Installer in PUP Directory",
+      "path_contains": [
+        "\\haozip\\ad\\",
+        "\\2345soft\\",
+        "\\kuaizip\\ad\\",
+        "\\zeropup_ctx_test\\ad\\"
+      ],
+      "filename_contains": [
+        "androwsinstaller.exe",
+        "pcyyb_sdk_dll.dll",
+        "ylh_sdk.dll",
+        "libamssdk.dll",
+        "bundled_silent_test.exe"
+      ],
+      "command_contains": [
+        "/silent",
+        "&silent=1",
+        "-silent",
+        "--silent"
+      ],
+      "severity": "high",
+      "category": "downloader",
+      "reason": "Legitimately signed third-party ad/downloader SDK bundled inside a known PUP directory or invoked with silent install flags"
+    }
+  ],
   "pup_signers": [
     {
       "id": "PUP.Signer.2345",
@@ -9,7 +71,23 @@
       "match_contains": "Shanghai 2345",
       "severity": "high",
       "category": "adware",
-      "reason": "Known aggressive adware / homepage-hijack publisher signature"
+      "reason": "Known aggressive adware / homepage-hijack / kernel-monitor publisher signature"
+    },
+    {
+      "id": "PUP.Signer.2345.CN",
+      "name": "2345 Bundled Suite / Adware (CN)",
+      "match_contains": "上海二三四五",
+      "severity": "high",
+      "category": "adware",
+      "reason": "Known aggressive adware publisher signature (Chinese subject CN)"
+    },
+    {
+      "id": "PUP.Signer.Wuchen",
+      "name": "2345 Affiliated Adware Entity (Wuchen)",
+      "match_contains": "上海戊晨信息科技",
+      "severity": "high",
+      "category": "adware",
+      "reason": "Affiliated entity observed inside 2345 HaoZip adware and cloud-control modules"
     },
     {
       "id": "PUP.Signer.LudashiBundle",
@@ -56,6 +134,130 @@
       "severity": "high",
       "category": "downloader",
       "reason": "Matches bundled downloader wrapper / test PUP naming pattern"
+    },
+    {
+      "id": "PUP.Meta.2345.KernelDropper",
+      "name": "2345 Ring-0 Driver Dropper & Injection Controller (RCMangeMonitor)",
+      "filename_contains": [
+        "haozipmgr.dll",
+        "haozipmgr64.dll",
+        "rcmangemonitor",
+        "ttmtor.sys",
+        "2345base.sys",
+        "2345quanpan.sys",
+        "servicesdri.sys",
+        "tknitrome.dll",
+        "tknitrome64.dll",
+        "2345rtprotect.exe",
+        "2345safecentersvc.exe",
+        "2345safesvc.exe",
+        "2345mpcsafe.exe"
+      ],
+      "company_contains": [
+        "2345.cc"
+      ],
+      "product_contains": [
+        "2345全盘平台"
+      ],
+      "path_contains": [
+        "\\haozip\\protect\\",
+        "\\2345soft\\2345pcsafe\\"
+      ],
+      "severity": "high",
+      "category": "rootkit",
+      "reason": "Matches 2345 GFSafeGuard/RCMangeMonitor kernel driver dropper or APC-injected guard DLL"
+    },
+    {
+      "id": "PUP.Meta.2345.BundledDownloader",
+      "name": "2345 / HaoZip Silent Cloud Downloader & Ad Engine",
+      "filename_contains": [
+        "2345safecenterinstaller.exe",
+        "assisthaozip.exe",
+        "assisthaozipmain.dll",
+        "haozipservice.exe",
+        "haozipservice.dll",
+        "haozipservicemanager.exe",
+        "haozipupdate.exe",
+        "2345picupdate.exe",
+        "2345previewdownload.dll",
+        "2345softinstallagent.exe",
+        "2345dlagent.exe",
+        "2345dlagent.dll",
+        "2345adloader.exe",
+        "2345ad.exe",
+        "2345adapp.dll"
+      ],
+      "company_contains": [],
+      "product_contains": [],
+      "path_contains": [
+        "\\2345soft\\haozip\\application\\",
+        "\\haozip\\ad\\"
+      ],
+      "severity": "high",
+      "category": "downloader",
+      "reason": "Matches 2345/HaoZip silent P2P/HTTP downloader, cloud-push service, or bundled ad engine"
+    },
+    {
+      "id": "PUP.Meta.2345.HomepageAndAssocHijacker",
+      "name": "2345 Homepage & UserChoice Default-App Hijacker",
+      "filename_contains": [
+        "haoziphomepage.exe",
+        "2345pichomepage.exe",
+        "haozipminipage.exe",
+        "2345minipage.exe",
+        "2345picminipage.exe",
+        "2345pinyinminipage.exe",
+        "2345picloader.exe",
+        "haoziploader.exe",
+        "protectapi.dll",
+        "protectapi64.dll"
+      ],
+      "company_contains": [],
+      "product_contains": [
+        "2345网址导航",
+        "2345看图王"
+      ],
+      "path_contains": [],
+      "severity": "high",
+      "category": "hijack",
+      "reason": "Matches 2345 homepage-locking, quick-launch spoof, or UserChoice hash-forgery module"
+    },
+    {
+      "id": "PUP.Meta.2345.SisterBrands",
+      "name": "2345 Sister-Brand Adware Suite (Qingniao / Kean)",
+      "filename_contains": [
+        "qingniaochrome.exe",
+        "qnwmain.exe",
+        "qnwplayer.exe",
+        "qnwservice.exe",
+        "keanmatting.exe",
+        "keanimagematting.dll",
+        "keanpdfmain.exe",
+        "keanpdfconverter.dll",
+        "2345chrome.exe",
+        "2345pdfreader.exe",
+        "2345pdfmain.exe",
+        "2345ocrmain.exe",
+        "2345speedup.exe"
+      ],
+      "company_contains": [
+        "keansoft",
+        "上海戊晨信息科技"
+      ],
+      "product_contains": [
+        "青鸟浏览器",
+        "青鸟壁纸",
+        "可安"
+      ],
+      "path_contains": [
+        "\\qingniaochrome\\",
+        "\\keanmatting\\",
+        "\\keanpdfconverter\\",
+        "\\qnwallpaper\\"
+      ],
+      "severity": "high",
+      "category": "adware",
+      "reason": "Matches 2345 cross-protected sister-brand adware ecosystem (Qingniao / Kean / 2345 PDF/OCR)"
     },
     {
       "id": "PUP.Meta.FakeCleaner",
@@ -109,6 +311,45 @@
       "severity": "high",
       "category": "persistence",
       "reason": "Matches known PUP auto-respawn task/service/startup entry"
+    },
+    {
+      "id": "PUP.Persist.2345Ecosystem",
+      "name": "2345 / HaoZip / Qingniao / Kean Persistent Service or Respawn Entry",
+      "name_contains": [
+        "haozipsvc",
+        "haozipservice",
+        "好压压缩核心服务",
+        "好压压缩服务",
+        "assisthaozip",
+        "ttmtor",
+        "2345base",
+        "2345safecentersvc",
+        "2345softsvc",
+        "2345rtprotect",
+        "qnwsvc",
+        "qnwservice",
+        "qingniaochrome",
+        "keanmatting",
+        "keanpdf"
+      ],
+      "command_contains": [
+        "haoziphomepage.exe",
+        "2345pichomepage.exe",
+        "assisthaozip.exe",
+        "haozipservice.exe",
+        "2345safecenterinstaller.exe",
+        "2345adloader.exe",
+        "2345ad.exe",
+        "keansoft.cn",
+        "50bangzh.com",
+        "-page_protect",
+        "-repairassoc",
+        "--installsafecenter",
+        "--trylocksafecenter"
+      ],
+      "severity": "high",
+      "category": "persistence",
+      "reason": "Matches verified 2345/HaoZip/Kean/Qnw auto-respawn service, cloud pusher, or homepage/assoc-lock entry"
     }
   ],
   "shortcut_hijack": {
@@ -118,6 +359,9 @@
       "firefox.exe",
       "brave.exe",
       "opera.exe",
+      "vivaldi.exe",
+      "chromium.exe",
+      "centbrowser.exe",
       "360se.exe",
       "360chrome.exe",
       "qqbrowser.exe",
@@ -128,6 +372,14 @@
       "http://",
       "https://",
       "2345.com",
+      "ie.2345.com",
+      "2345.cc",
+      "keansoft.cn",
+      "50bangzh.com",
+      "f=x1_x2_",
+      "-start=quicklaunch",
+      "-page_protect",
+      "haoziphomepage",
       "hao123.com",
       "duba.com",
       "123.sogou.com",
@@ -136,5 +388,15 @@
       "&channel=",
       "zeropup-hijack-test"
     ]
-  }
+  },
+  "hijack_progids": [
+    "2345explorerhtml",
+    "qingniaochromehtml",
+    "haozip.",
+    "2345pic.",
+    "2345pdf.",
+    "kuaiyazip.",
+    "kuaizip.",
+    "zeropup_hijack_progid_test"
+  ]
 }

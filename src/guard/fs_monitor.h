@@ -26,7 +26,7 @@ public:
     std::vector<std::wstring> watchedDirs() const;
 
 private:
-    void watchDirectoryThread(std::wstring dirPath);
+    void watchDirectoryThread(std::wstring dirPath, bool recursive, bool driversOnly);
     bool shouldInspectNow(const std::wstring &fullPath);
 
     mutable std::mutex m_mutex;

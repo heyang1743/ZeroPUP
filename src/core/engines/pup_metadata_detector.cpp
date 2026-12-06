@@ -22,9 +22,6 @@ std::string findAnyMatch(const std::string &haystackLower, const std::vector<std
 
 std::optional<DetectionHit> PupMetadataDetector::evaluate(const InspectContext &ctx) const
 {
-    if (ctx.signatureTrusted) {
-        return std::nullopt;
-    }
     if (ctx.target.filePath.empty()) {
         return std::nullopt;
     }
@@ -32,6 +29,70 @@ std::optional<DetectionHit> PupMetadataDetector::evaluate(const InspectContext &
     std::filesystem::path p(ctx.target.filePath);
     const std::string fullPathLower = toLowerAscii(wideToUtf8(ctx.target.filePath));
     const std::string fileNameLower = toLowerAscii(wideToUtf8(p.filename().wstring()));
+    const std::string cmdLower = toLowerAscii(wideToUtf8(ctx.target.commandLine));
+
+    // 1. Context-override rules (runs BEFORE signatureTrusted bypass to catch white-signed
+    //    bundled silent adware/installers placed inside PUP Ad/ directories)
+    for (const auto &rule : ctx.rules.contextOverrides) {
+        std::string pathHit = findAnyMatch(fullPathLower, rule.pathContainsLower);
+        if (pathHit.empty()) {
+            continue;
+        }
+        std::string fnHit = findAnyMatch(fileNameLower, rule.filenameContainsLower);
+        std::string cmdHit = findAnyMatch(cmdLower, rule.commandContainsLower);
+        if (!fnHit.empty() || !cmdHit.empty()) {
+            DetectionHit hit;
+            hit.targetKind = ctx.target.kind;
+            hit.ruleId = rule.id;
+            hit.ruleName = rule.name;
+            hit.engineName = name();
+            hit.category = rule.category;
+            hit.severity = rule.severity;
+            hit.displayName = ctx.target.displayName.empty()
+                    ? wideToUtf8(p.filename().wstring())
+                    : ctx.target.displayName;
+            hit.filePath = ctx.target.filePath;
+            hit.location = ctx.target.extraLocation;
+            hit.valueName = ctx.target.extraValueName;
+            hit.signerName = ctx.signature.signerName;
+            hit.signatureValid = ctx.signature.isValid;
+            hit.sha256 = ctx.sha256;
+            hit.pid = ctx.target.pid;
+            hit.evidence = "Context override matched path \"" + pathHit + "\" + "
+                    + (!fnHit.empty() ? ("filename \"" + fnHit + "\"") : ("command \"" + cmdHit + "\""))
+                    + " (" + rule.reason + ")";
+            return hit;
+        }
+    }
+
+    if (ctx.signatureTrusted) {
+        return std::nullopt;
+    }
+
+    // 2. UPX-packed + whitespace-disguised VersionInfo heuristic (catches HaoZipMgr.dll / RCMangeMonitor style controllers)
+    if (!ctx.isMicrosoftSigned && ctx.metadata.hasUpxSection && ctx.metadata.hasBlankDisguisedVersionInfo) {
+        DetectionHit hit;
+        hit.targetKind = ctx.target.kind;
+        hit.ruleId = "PUP.Heuristic.PackedDisguisedModule";
+        hit.ruleName = "UPX-Packed Binary with Whitespace-Disguised VersionInfo";
+        hit.engineName = name();
+        hit.category = "rootkit";
+        hit.severity = Severity::High;
+        hit.displayName = ctx.target.displayName.empty()
+                ? wideToUtf8(p.filename().wstring())
+                : ctx.target.displayName;
+        hit.filePath = ctx.target.filePath;
+        hit.location = ctx.target.extraLocation;
+        hit.valueName = ctx.target.extraValueName;
+        hit.signerName = ctx.signature.signerName;
+        hit.signatureValid = ctx.signature.isValid;
+        hit.sha256 = ctx.sha256;
+        hit.pid = ctx.target.pid;
+        hit.evidence = "Non-trusted PE uses UPX packing (UPX0/UPX1) combined with blank/whitespace-padded "
+                       "OriginalFilename/FileDescription disguise (typical of aggressive PUP kernel controllers).";
+        return hit;
+    }
+
     const std::string companyLower = toLowerAscii(ctx.metadata.companyName);
     const std::string productLower = toLowerAscii(ctx.metadata.productName);
     const std::string origNameLower = toLowerAscii(ctx.metadata.originalFilename);

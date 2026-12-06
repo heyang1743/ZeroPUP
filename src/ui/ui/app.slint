@@ -6,6 +6,7 @@ import {
     QuarantineRowItem,
     AllowlistRowItem,
     EngineRowItem,
+    TamperEventItem,
 } from "types.slint";
 import { DashboardPage } from "pages/dashboard.slint";
 import { ScannerPage } from "pages/scanner.slint";
@@ -15,7 +16,7 @@ import { SettingsPage } from "pages/settings.slint";
 import { AlertDialog } from "dialogs/alert_dialog.slint";
 import { ConfirmDialog } from "dialogs/confirm_dialog.slint";
 
-export { Theme, I18n, ScanHitItem, GuardEventItem, QuarantineRowItem, AllowlistRowItem, EngineRowItem }
+export { Theme, I18n, ScanHitItem, GuardEventItem, QuarantineRowItem, AllowlistRowItem, EngineRowItem, TamperEventItem }
 
 component CaptionButton inherits Rectangle {
     in property <string> icon-name: "win-min";
@@ -56,11 +57,11 @@ export component AppWindow inherits Window {
     in-out property <bool> is-maximized: false;
     in-out property <int> active-page: 0;
     in-out property <bool> sidebar-collapsed: false;
-    in property <string> app-version: "1.0.0";
+    in property <string> app-version: "1.1.4";
     in property <bool> connected: false;
-    in property <bool> service-mode: false;
     in property <bool> service-installed: false;
     in property <bool> service-running: false;
+    in-out property <bool> reboot-pending-alert: false;
     in-out property <string> toast-message: "";
     in property <string> toast-kind: "info";
 
@@ -68,11 +69,24 @@ export component AppWindow inherits Window {
     in property <bool> protection-enabled: true;
     in property <bool> fs-monitor-enabled: true;
     in property <bool> proc-monitor-enabled: true;
+    in property <bool> reg-monitor-enabled: true;
+    in property <bool> self-defense-enabled: true;
+    in property <bool> process-dacl-hardened: false;
+    in property <bool> scm-recovery-active: false;
+    in property <bool> install-dir-protected: false;
+    in property <bool> data-dir-protected: false;
+    in property <int> integrity-sealed-count: 0;
+    in property <int> tamper-heals-count: 0;
+    in property <[TamperEventItem]> tamper-events: [];
+    in property <bool> hvci-enabled: false;
+    in property <bool> secure-boot-enabled: false;
+    in property <bool> ucpd-enabled: false;
     in property <int> paused-minutes-left: 0;
     in property <int> pup-rules-count: 0;
     in property <int> trusted-signers-count: 0;
     in property <int> quarantine-count: 0;
     in property <int> allowlist-count: 0;
+    in property <string> data-dir: "";
     in property <string> rules-dir: "";
     in property <string> rules-updated-at: "";
     in property <[string]> watched-dirs: [];
@@ -126,11 +140,10 @@ export component AppWindow inherits Window {
     callback page-selected(int);
     callback modal-state-changed(bool);
 
-    callback start-portable-guard();
-    callback install-service();
-    callback uninstall-service();
     callback start-service();
     callback stop-service();
+    callback open-core-isolation();
+    callback open-default-apps();
 
     callback start-quick-scan();
     callback start-custom-scan(string);
@@ -144,6 +157,7 @@ export component AppWindow inherits Window {
     callback toggle-protection(bool);
     callback toggle-fs-monitor(bool);
     callback toggle-proc-monitor(bool);
+    callback toggle-reg-monitor(bool);
     callback pause-15m();
     callback add-watched-dir(string);
     callback remove-watched-dir(int);
@@ -159,6 +173,8 @@ export component AppWindow inherits Window {
     callback open-rules-folder();
     callback open-data-folder();
     callback toggle-engine(string, bool);
+    callback toggle-self-defense(bool);
+    callback refresh-tamper-events();
     callback theme-changed(bool);
     callback language-changed(bool);
 
@@ -392,6 +408,16 @@ export component AppWindow inherits Window {
                                         bg: root.protection-enabled ? Theme.success-soft : Theme.warning-soft;
                                     }
                                 }
+
+                                if root.connected && root.self-defense-enabled : Rectangle {
+                                    y: (parent.height - 22px) / 2;
+                                    height: 22px;
+                                    PillBadge {
+                                        text: I18n.zh ? "防篡改加固" : "Self-Defense";
+                                        fg: Theme.accent;
+                                        bg: Theme.accent-soft;
+                                    }
+                                }
                             }
                         }
 
@@ -438,9 +464,38 @@ export component AppWindow inherits Window {
                             SoftButton {
                                 compact: true;
                                 primary: true;
-                                text: I18n.btn-start-portable;
-                                clicked => { root.start-portable-guard(); }
+                                text: I18n.btn-start-service;
+                                clicked => { root.start-service(); }
                             }
+                        }
+                    }
+                }
+
+                // Boot-time cleanup reboot notice banner
+                if root.reboot-pending-alert : Rectangle {
+                    height: 40px;
+                    background: Theme.danger-soft;
+                    HorizontalLayout {
+                        padding-left: 18px;
+                        padding-right: 18px;
+                        spacing: 12px;
+                        alignment: space-between;
+                        Text {
+                            text: I18n.zh
+                                ? "已禁用被锁定的驱动并加入开机早期清理队列（PendingFileRenameOperations），请重启电脑以完成彻底清除。"
+                                : "Locked driver disabled & scheduled for boot-time deletion. Please reboot Windows to complete removal.";
+                            color: Theme.text-primary;
+                            font-size: 12px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                        SoftButton {
+                            compact: true;
+                            ghost: true;
+                            text: I18n.zh ? "知道了" : "Dismiss";
+                            clicked => { root.reboot-pending-alert = false; }
                         }
                     }
                 }
@@ -519,6 +574,7 @@ export component AppWindow inherits Window {
                         protection-enabled: root.protection-enabled;
                         fs-monitor-enabled: root.fs-monitor-enabled;
                         proc-monitor-enabled: root.proc-monitor-enabled;
+                        reg-monitor-enabled: root.reg-monitor-enabled;
                         watched-dirs: root.watched-dirs;
                         new-dir-input <=> root.new-dir-input;
                         events: root.guard-events;
@@ -526,6 +582,7 @@ export component AppWindow inherits Window {
                         toggle-protection(v) => { root.toggle-protection(v); }
                         toggle-fs-monitor(v) => { root.toggle-fs-monitor(v); }
                         toggle-proc-monitor(v) => { root.toggle-proc-monitor(v); }
+                        toggle-reg-monitor(v) => { root.toggle-reg-monitor(v); }
                         add-watched-dir(d) => { root.add-watched-dir(d); }
                         remove-watched-dir(idx) => { root.remove-watched-dir(idx); }
                         refresh-events => { root.refresh-events(); }
@@ -563,23 +620,35 @@ export component AppWindow inherits Window {
                         width: parent.width;
                         height: parent.height;
                         connected: root.connected;
-                        service-mode: root.service-mode;
                         service-installed: root.service-installed;
                         service-running: root.service-running;
                         app-version: root.app-version;
+                        data-dir: root.data-dir;
                         rules-dir: root.rules-dir;
                         rules-updated-at: root.rules-updated-at;
                         pup-rules-count: root.pup-rules-count;
                         trusted-signers-count: root.trusted-signers-count;
                         engines: root.engines;
+                        self-defense-enabled: root.self-defense-enabled;
+                        process-dacl-hardened: root.process-dacl-hardened;
+                        scm-recovery-active: root.scm-recovery-active;
+                        install-dir-protected: root.install-dir-protected;
+                        data-dir-protected: root.data-dir-protected;
+                        integrity-sealed-count: root.integrity-sealed-count;
+                        tamper-heals-count: root.tamper-heals-count;
+                        tamper-events: root.tamper-events;
+                        hvci-enabled: root.hvci-enabled;
+                        secure-boot-enabled: root.secure-boot-enabled;
+                        ucpd-enabled: root.ucpd-enabled;
 
                         reload-rules => { root.reload-rules(); }
                         open-rules-folder => { root.open-rules-folder(); }
                         open-data-folder => { root.open-data-folder(); }
+                        open-core-isolation => { root.open-core-isolation(); }
+                        open-default-apps => { root.open-default-apps(); }
                         toggle-engine(id, en) => { root.toggle-engine(id, en); }
-                        start-portable-guard => { root.start-portable-guard(); }
-                        install-service => { root.install-service(); }
-                        uninstall-service => { root.uninstall-service(); }
+                        toggle-self-defense(en) => { root.toggle-self-defense(en); }
+                        refresh-tamper-events => { root.refresh-tamper-events(); }
                         start-service => { root.start-service(); }
                         stop-service => { root.stop-service(); }
                         theme-changed(d) => { root.theme-changed(d); }

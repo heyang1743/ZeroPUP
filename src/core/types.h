@@ -14,18 +14,34 @@ enum class TargetKind {
     WindowsService,
     IfeoHijack,
     ShortcutHijack,
+    KernelDriver,
+    MinifilterDriver,
+    ServiceDllHijack,
+    ClassFilterHijack,
+    RegistryHijack,
+    ComHijack,
+    UserChoiceHijack,
+    AmsiTamper,
 };
 
 inline std::string targetKindToString(TargetKind k)
 {
     switch (k) {
-    case TargetKind::File:            return "file";
-    case TargetKind::Process:         return "process";
-    case TargetKind::RegistryRun:     return "registry_run";
-    case TargetKind::ScheduledTask:   return "scheduled_task";
-    case TargetKind::WindowsService:  return "windows_service";
-    case TargetKind::IfeoHijack:      return "ifeo_hijack";
-    case TargetKind::ShortcutHijack:  return "shortcut_hijack";
+    case TargetKind::File:              return "file";
+    case TargetKind::Process:           return "process";
+    case TargetKind::RegistryRun:       return "registry_run";
+    case TargetKind::ScheduledTask:     return "scheduled_task";
+    case TargetKind::WindowsService:    return "windows_service";
+    case TargetKind::IfeoHijack:        return "ifeo_hijack";
+    case TargetKind::ShortcutHijack:    return "shortcut_hijack";
+    case TargetKind::KernelDriver:      return "kernel_driver";
+    case TargetKind::MinifilterDriver:  return "minifilter_driver";
+    case TargetKind::ServiceDllHijack:  return "service_dll_hijack";
+    case TargetKind::ClassFilterHijack: return "class_filter_hijack";
+    case TargetKind::RegistryHijack:    return "registry_hijack";
+    case TargetKind::ComHijack:         return "com_hijack";
+    case TargetKind::UserChoiceHijack:  return "user_choice_hijack";
+    case TargetKind::AmsiTamper:        return "amsi_tamper";
     }
     return "file";
 }
@@ -53,13 +69,18 @@ struct SignatureInfo {
     bool isSigned = false;
     bool isValid = false;
     bool isCatalogSigned = false;
-    std::string signerName;    // Subject CN / Organization
-    std::string thumbprint;    // SHA-1 cert thumbprint (lowercase hex)
-    std::string statusText;    // e.g. "Valid", "Unsigned", "Untrusted"
+    bool isWhqlThirdParty = false;         // True if signed/nested-signed by MS WHQL Third-Party Hardware Publisher
+    std::string signerName;                // Primary Subject CN / Organization
+    std::vector<std::string> allSignerNames; // Primary + all nested (szOID_NESTED_SIGNATURE) signers
+    std::string thumbprint;                // SHA-1 cert thumbprint (lowercase hex)
+    std::string statusText;                // e.g. "Valid", "Unsigned", "Untrusted"
 };
 
 struct PeMetadata {
     bool hasVersionInfo = false;
+    bool hasUpxSection = false;                // UPX0 / UPX1 / UPX2 packer section present
+    bool hasRwxSection = false;                // Any PE section with READ|WRITE|EXECUTE (non-HVCI compliant)
+    bool hasBlankDisguisedVersionInfo = false; // Whitespace-padded OriginalFilename (e.g. "   .dll") or FileDescription
     std::string companyName;
     std::string productName;
     std::string fileDescription;
@@ -77,10 +98,13 @@ struct LnkInfo {
 struct ScanTarget {
     TargetKind kind = TargetKind::File;
     std::string displayName;        // Human-readable name (task/service/reg value/exe name)
-    std::wstring filePath;          // Associated executable or .lnk file path
-    std::wstring commandLine;       // Full raw command line (for Run/Task/Service/Process)
-    std::wstring extraLocation;     // Registry key path, Task path, Service name, or LNK target
-    std::wstring extraValueName;    // Registry value name or IFEO image name
+    std::wstring filePath;          // Associated executable, driver (.sys), DLL, or .lnk file path
+    std::wstring commandLine;       // Full raw command line / raw registry value
+    std::wstring extraLocation;     // Registry key path, Task path, Service name, or LNK path
+    std::wstring extraValueName;    // Registry value name, IFEO image name, or filter driver name
+    std::wstring extraMeta;         // Optional: Minifilter altitude, COM CLSID, or service name for filter
+    std::wstring baselineValue;     // Optional: Pre-hijack snapshot value for 1-click rollback
+    uint32_t serviceType = 0;       // Optional: Win32 service/driver type (1=kernel, 2=FS, etc.)
     uint32_t pid = 0;
 };
 
@@ -90,13 +114,15 @@ struct DetectionHit {
     std::string ruleId;
     std::string ruleName;
     std::string engineName;
-    std::string category;           // adware / downloader / persistence / hijack / test
+    std::string category;           // adware / downloader / persistence / hijack / driver / byovd / test
     Severity severity = Severity::Medium;
     std::string displayName;
     std::wstring filePath;
     std::wstring location;          // Registry key / task path / service name / .lnk path
-    std::wstring valueName;         // Registry value name or IFEO exe name
+    std::wstring valueName;         // Registry value name, IFEO exe name, or filter entry name
     std::wstring originalArgs;      // For shortcut hijack restoration
+    std::wstring baselineValue;     // For registry/driver hijack rollback restoration
+    std::wstring relatedService;    // Optional: backing service/driver name (e.g. for ClassFilter/Minifilter)
     std::string signerName;
     bool signatureValid = false;
     std::string sha256;
@@ -115,8 +141,11 @@ struct QuarantineEntry {
     std::string originalPathUtf8;
     std::string quarantineFileUtf8;
     std::string targetKind;
-    std::string locationUtf8;       // Optional: shortcut/reg location
+    std::string locationUtf8;       // Optional: shortcut/reg key location
     std::string originalArgsUtf8;   // Optional: original shortcut args
+    std::string regValueNameUtf8;   // Optional: backed-up registry value name
+    uint32_t regValueType = 0;      // Optional: REG_SZ / REG_EXPAND_SZ / REG_MULTI_SZ / REG_DWORD
+    std::string regDataUtf8;        // Optional: backed-up registry value data (multi-sz encoded with '\n')
 };
 
 struct AllowlistEntry {

@@ -18,7 +18,8 @@ class RpcServer
 {
 public:
     using Handler = std::function<minijson::Value(
-            const std::string &method, const minijson::Value &params, int &outErrorCode, std::string &outErrorMsg)>;
+            const std::string &method, const minijson::Value &params, bool callerIsAdmin,
+            int &outErrorCode, std::string &outErrorMsg)>;
 
     RpcServer() = default;
     ~RpcServer();

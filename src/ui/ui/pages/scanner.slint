@@ -52,8 +52,8 @@ export component ScannerPage inherits Rectangle {
                         }
                         Text {
                             text: I18n.zh
-                                ? "快速体检覆盖：注册表自启项、计划任务、第三方服务、IFEO 映像劫持、桌面/任务栏快捷方式劫持与活跃进程"
-                                : "Quick Scan covers: Startup Registry, Scheduled Tasks, Services, IFEO, Browser .lnk Hijacks & Active Processes";
+                                ? "快速体检覆盖：自启项、计划任务、服务与 svchost ServiceDll、内核驱动/Minifilter/BYOVD、设备过滤链(UpperFilters)、Winlogon/AppInit/COM 劫持、IFEO、快捷方式与活跃进程"
+                                : "Quick Scan covers: Startup, Tasks, Services/ServiceDll, Kernel Drivers/Minifilters/BYOVD, UpperFilters, Winlogon/AppInit/COM Hijacks, IFEO, Shortcuts & Processes";
                             color: Theme.text-secondary;
                             font-size: Theme.text-caption;
                             wrap: word-wrap;

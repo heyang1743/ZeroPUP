@@ -13,10 +13,10 @@ Built entirely with **C++20, native Win32 APIs, and a native Slint C++20 UI**—
 - **Zero Kernel Driver & Zero Browser Bloat**
   - Pure user-mode Win32 architecture—100% compatible with HVCI (Memory Integrity) and Secure Boot, with zero BSOD risk.
   - Native **Slint C++20** desktop frontend (`ZeroPUPUI.exe`, frameless modern Dark/Light UI + bilingual EN/ZH + DPI-aware Win32 tray host) paired with an ultra-lightweight ~390 KB background daemon (`ZeroPUPGuard.exe`).
-- **Dual-Process Separation (`ZeroPUPGuard` + `ZeroPUPUI`)**
-  - **Portable Mode (Zero Residue)**: Double-click `ZeroPUPUI.exe` to automatically launch `ZeroPUPGuard.exe --portable`; all state stays inside `.\Data\`.
-  - **Windows Service Mode**: Optionally install `ZeroPUPGuardSvc` (`--install-service`) so resident protection runs automatically at boot without repeated UAC prompts.
-  - Communicates over a local-only Named-Pipe JSON-RPC 2.0 channel (`\\.\pipe\ZeroPUPApi`, `PIPE_REJECT_REMOTE_CLIENTS` + scoped DACL).
+- **Installer-Only `LocalSystem` Service Architecture (`ZeroPUPGuardSvc` + `ZeroPUPUI`)**
+  - Installs cleanly to `C:\Program Files\ZeroPUP\` via the official Inno Setup installer (`ZeroPUP-*-windows-x64-setup.exe`), keeping runtime logs, allowlist, and quarantined `.zpq` vault isolated in `C:\ProgramData\ZeroPUP\`.
+  - Runs `ZeroPUPGuardSvc` strictly as a hardened `LocalSystem` Windows Service (Session 0) with `WTSQueryUserToken` & `HKEY_USERS` multi-user profile scanning so daily `ZeroPUPUI.exe` usage requires zero UAC prompts.
+  - Communicates over a local-only Named-Pipe JSON-RPC 2.0 channel (`\\.\pipe\ZeroPUPApi`, `PIPE_REJECT_REMOTE_CLIENTS` + scoped DACL + kernel client-impersonation admin checks for maintenance operations).
 - **External Hot-Reloadable JSON Rulebase (No Recompile Needed)**
   - [`rules/trusted_signers.json`](rules/trusted_signers.json): Offline Authenticode verification (embedded PKCS#7 + Windows system `.cat` catalog fallback via `WinVerifyTrust` / `CryptCATAdmin*`) bypasses verified Microsoft & trusted publishers to eliminate false positives.
   - [`rules/pup_rules.json`](rules/pup_rules.json): Community-maintainable rules for PUP signer reputation, PE version metadata & downloader wrappers, persistence task/service patterns, and browser `.lnk` shortcut URL hijacking.
@@ -26,6 +26,9 @@ Built entirely with **C++20, native Win32 APIs, and a native Slint C++20 UI**—
 - **Resident Real-Time Guard**
   - Overlapped `ReadDirectoryChangesW` monitor with per-path debouncing watching `Downloads`, `Desktop`, and `%TEMP%` (customizable).
   - Lightweight process launch guard that suspends matched PUP processes and pushes an interactive decision alert to `ZeroPUPUI` (*Quarantine & Clean* / *Trust & Allowlist* / *Allow Once*).
+- **Multi-Layer User-Mode Self-Defense & Anti-Tamper (v1.1.x)**
+  - Kernel-enforced Process/Thread & Service DACL hardening denies `PROCESS_TERMINATE` / `PROCESS_SUSPEND_RESUME` / `THREAD_SUSPEND_RESUME` / `sc stop` / `sc delete`, plus `ProcessExtensionPointDisablePolicy` & `ProcessDynamicCodePolicy`.
+  - SID-based NTFS ACL locking (`SYSTEM`-only write) on `C:\Program Files\ZeroPUP\` and `C:\ProgramData\ZeroPUP\`, paired with Windows SCM 1s/2s/5s auto-recovery, `QueryUnbiasedInterruptTime` hostile suspension detection, SHA-256 rule/config integrity self-healing, and an admin-authenticated maintenance unlock channel for seamless Inno Setup upgrades/uninstalls.
 - **Extensible Architecture for Future AV Strategies**
   - Every detector implements a clean [`IDetector`](src/core/engines/detector.h) interface managed by [`EngineRegistry`](src/core/engines/engine_registry.h), with built-in Phase 3 extension slots ready for **YARA Rules**, **Privacy-First Cloud Hash Lookup (SHA-256 only)**, and **Signature-Aware Behavioral Guard**.
 

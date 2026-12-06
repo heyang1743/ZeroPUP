@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(ZeroPUP VERSION 1.0.0 LANGUAGES CXX)
+project(ZeroPUP VERSION 1.1.4 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -27,13 +27,15 @@ add_library(zeropup_common STATIC
     src/common/paths.cpp
     src/common/hardening.h
     src/common/hardening.cpp
+    src/common/self_defense.h
+    src/common/self_defense.cpp
     src/common/ipc_protocol.h
     src/common/ipc_protocol.cpp
 )
 target_include_directories(zeropup_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(zeropup_common PUBLIC bcrypt advapi32 shell32 ole32 user32)
+target_link_libraries(zeropup_common PUBLIC bcrypt advapi32 shell32 ole32 user32 wtsapi32)
 
-# 2. Core PUP inspection, detection, scanning & remediation engine
+# 2. Core PUP inspection, detection, scanning, remediation & integrity engine
 add_library(zeropup_core STATIC
     src/core/types.h
     src/core/inspect/codesign.h
@@ -45,6 +47,8 @@ add_library(zeropup_core STATIC
     src/core/rules/rule_store.h
     src/core/rules/rule_store.cpp
     src/core/engines/detector.h
+    src/core/engines/driver_registry_detector.h
+    src/core/engines/driver_registry_detector.cpp
     src/core/engines/pup_signature_detector.h
     src/core/engines/pup_signature_detector.cpp
     src/core/engines/pup_metadata_detector.h
@@ -63,6 +67,10 @@ add_library(zeropup_core STATIC
     src/core/remediation/quarantine.cpp
     src/core/remediation/cleaner.h
     src/core/remediation/cleaner.cpp
+    src/core/security/integrity_guard.h
+    src/core/security/integrity_guard.cpp
+    src/core/security/system_hardening.h
+    src/core/security/system_hardening.cpp
 )
 target_include_directories(zeropup_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(zeropup_core PUBLIC
@@ -77,9 +85,10 @@ target_link_libraries(zeropup_core PUBLIC
     taskschd
     psapi
     advapi32
+    fltlib
 )
 
-# 3. Background guard daemon & Windows Service (ZeroPUPGuard.exe)
+# 3. Windows Service daemon (ZeroPUPGuard.exe)
 add_executable(ZeroPUPGuard
     src/guard/main.cpp
     src/guard/service_host.h
@@ -88,6 +97,8 @@ add_executable(ZeroPUPGuard
     src/guard/fs_monitor.cpp
     src/guard/proc_monitor.h
     src/guard/proc_monitor.cpp
+    src/guard/registry_monitor.h
+    src/guard/registry_monitor.cpp
     src/guard/rpc_server.h
     src/guard/rpc_server.cpp
 )
@@ -99,12 +110,29 @@ if (MSVC)
     )
 endif()
 
-# Copy default rules next to ZeroPUPGuard.exe after build
-add_custom_command(TARGET ZeroPUPGuard POST_BUILD
+# Always sync external rules/*.json next to ZeroPUPGuard.exe on every build (even when only JSON rules change)
+add_custom_target(sync_zeropup_rules ALL
+    COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:ZeroPUPGuard>/rules
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         ${CMAKE_CURRENT_SOURCE_DIR}/rules
         $<TARGET_FILE_DIR:ZeroPUPGuard>/rules
+    COMMENT "Syncing rules/*.json to runtime output directory"
 )
+add_dependencies(ZeroPUPGuard sync_zeropup_rules)
+
+# Bundle MSVC C++ runtime DLLs alongside ZeroPUP binaries so clean Windows VMs / PCs start ZeroPUPGuardSvc without missing VCRUNTIME140.dll
+if (MSVC)
+    set(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS_SKIP TRUE)
+    include(InstallRequiredSystemLibraries)
+    if (CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS)
+        add_custom_command(TARGET ZeroPUPGuard POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS}
+                $<TARGET_FILE_DIR:ZeroPUPGuard>
+            COMMENT "Copying MSVC redistributable runtime DLLs next to ZeroPUPGuard.exe"
+        )
+    endif()
+endif()
 
 # 4. Native Slint C++20 lightweight desktop UI (ZeroPUPUI.exe)
 if (ZEROPUP_BUILD_UI)
@@ -116,7 +144,11 @@ if (ZEROPUP_BUILD_TESTS)
     enable_testing()
     add_executable(zeropup_tests
         tests/test_main.cpp
+        src/guard/registry_monitor.h
+        src/guard/registry_monitor.cpp
     )
     target_link_libraries(zeropup_tests PRIVATE zeropup_core zeropup_common)
+    target_compile_definitions(zeropup_tests PRIVATE ZEROPUP_SOURCE_RULES_DIR=L"${CMAKE_CURRENT_SOURCE_DIR}/rules")
+    add_dependencies(zeropup_tests sync_zeropup_rules)
     add_test(NAME zeropup_tests COMMAND zeropup_tests)
 endif()

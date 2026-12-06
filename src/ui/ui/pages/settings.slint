@@ -1,27 +1,43 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme, Card, PillBadge, SoftButton, ToggleSwitch } from "../theme.slint";
 import { I18n } from "../i18n.slint";
-import { EngineRowItem } from "../types.slint";
+import { EngineRowItem, TamperEventItem } from "../types.slint";
 
 export component SettingsPage inherits Rectangle {
     in property <bool> connected: false;
-    in property <bool> service-mode: false;
     in property <bool> service-installed: false;
     in property <bool> service-running: false;
-    in property <string> app-version: "1.0.0";
+    in property <string> app-version: "1.1.4";
+    in property <string> data-dir: "";
     in property <string> rules-dir: "";
     in property <string> rules-updated-at: "";
     in property <int> pup-rules-count: 0;
     in property <int> trusted-signers-count: 0;
     in property <[EngineRowItem]> engines: [];
 
+    // v1.1.1 Installer/Service Self-Defense state
+    in property <bool> self-defense-enabled: true;
+    in property <bool> process-dacl-hardened: false;
+    in property <bool> scm-recovery-active: false;
+    in property <bool> install-dir-protected: false;
+    in property <bool> data-dir-protected: false;
+    in property <int> integrity-sealed-count: 0;
+    in property <int> tamper-heals-count: 0;
+    in property <[TamperEventItem]> tamper-events: [];
+
+    // v1.1.4 Windows native hardware/kernel hardening baseline
+    in property <bool> hvci-enabled: false;
+    in property <bool> secure-boot-enabled: false;
+    in property <bool> ucpd-enabled: false;
+
     callback reload-rules();
     callback open-rules-folder();
     callback open-data-folder();
+    callback open-core-isolation();
+    callback open-default-apps();
     callback toggle-engine(string, bool);
-    callback start-portable-guard();
-    callback install-service();
-    callback uninstall-service();
+    callback toggle-self-defense(bool);
+    callback refresh-tamper-events();
     callback start-service();
     callback stop-service();
     callback theme-changed(bool);
@@ -38,6 +54,199 @@ export component SettingsPage inherits Rectangle {
             padding-bottom: Theme.page-pad-y;
             spacing: Theme.section-gap;
             alignment: start;
+
+            // Self-Defense & Anti-Tamper Card
+            Card {
+                border-color: root.self-defense-enabled && root.connected ? Theme.success : Theme.border;
+
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        spacing: 12px;
+                        VerticalLayout {
+                            spacing: 3px;
+                            horizontal-stretch: 1;
+                            Text {
+                                text: I18n.zh ? "自身防篡改与反暂停保护（Self-Defense）" : "Self-Defense & Anti-Tamper Protection";
+                                color: Theme.text-primary;
+                                font-size: Theme.text-h2;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: I18n.zh
+                                    ? "基于 LocalSystem 系统服务的多层自我保护：进程/线程与服务 DACL 锁定、安装与数据目录 NTFS ACL 仅 SYSTEM 可写、SCM 故障自动重启、恶意挂起探测及规则配置篡改自动回滚。"
+                                    : "LocalSystem service self-defense: Process/Thread/Service DACL lock, SYSTEM-only NTFS ACL on install & ProgramData folders, SCM auto-recovery, freeze detection, and rule/config integrity self-healing.";
+                                color: Theme.text-secondary;
+                                font-size: Theme.text-caption;
+                                wrap: word-wrap;
+                            }
+                        }
+                        ToggleSwitch {
+                            checked: root.self-defense-enabled;
+                            enabled: root.connected;
+                            toggled(v) => { root.toggle-self-defense(v); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        PillBadge {
+                            text: root.process-dacl-hardened
+                                ? (I18n.zh ? "进程/服务 DACL: 已锁定" : "Process/Svc DACL: Locked")
+                                : (I18n.zh ? "DACL: 未锁定" : "DACL: Unlocked");
+                            fg: root.process-dacl-hardened ? Theme.success : Theme.text-muted;
+                            bg: root.process-dacl-hardened ? Theme.success-soft : Theme.bg-elevated;
+                        }
+                        PillBadge {
+                            text: root.scm-recovery-active
+                                ? (I18n.zh ? "SCM 故障自动重启: 已启用" : "SCM Auto-Restart: Active")
+                                : (I18n.zh ? "SCM 恢复: 待连接" : "SCM Recovery: Inactive");
+                            fg: root.scm-recovery-active ? Theme.success : Theme.text-muted;
+                            bg: root.scm-recovery-active ? Theme.success-soft : Theme.bg-elevated;
+                        }
+                        PillBadge {
+                            text: (root.install-dir-protected || root.data-dir-protected)
+                                ? (I18n.zh ? "目录 NTFS ACL: 已加固" : "Folder NTFS ACL: Locked")
+                                : (I18n.zh ? "目录 ACL: 仅安装后生效" : "Folder ACL: Service Only");
+                            fg: (root.install-dir-protected || root.data-dir-protected) ? Theme.success : Theme.text-muted;
+                            bg: (root.install-dir-protected || root.data-dir-protected) ? Theme.success-soft : Theme.bg-elevated;
+                        }
+                        PillBadge {
+                            text: (I18n.zh ? "封签自愈: " : "Sealed/Healed: ") + root.integrity-sealed-count + " / " + root.tamper-heals-count;
+                            fg: root.tamper-heals-count > 0 ? Theme.warning : Theme.accent;
+                            bg: root.tamper-heals-count > 0 ? Theme.warning-soft : Theme.accent-soft;
+                        }
+                    }
+
+                    if root.tamper-events.length > 0 : VerticalLayout {
+                        spacing: 6px;
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text {
+                                text: I18n.zh ? "防篡改与自愈审计记录" : "Anti-Tamper & Self-Heal Audit Log";
+                                color: Theme.text-secondary;
+                                font-size: Theme.text-caption;
+                                font-weight: 600;
+                            }
+                            SoftButton {
+                                compact: true;
+                                ghost: true;
+                                text: I18n.btn-refresh;
+                                clicked => { root.refresh-tamper-events(); }
+                            }
+                        }
+                        for tev in root.tamper-events : Rectangle {
+                            min-height: 36px;
+                            border-radius: 6px;
+                            background: Theme.bg-elevated;
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                padding-top: 6px;
+                                padding-bottom: 6px;
+                                spacing: 10px;
+                                Text {
+                                    width: 132px;
+                                    text: tev.timestamp;
+                                    color: Theme.text-muted;
+                                    font-family: Theme.font-mono;
+                                    font-size: Theme.text-micro;
+                                    vertical-alignment: center;
+                                }
+                                PillBadge {
+                                    text: tev.kind;
+                                    fg: Theme.warning;
+                                    bg: Theme.warning-soft;
+                                }
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: tev.details;
+                                    color: Theme.text-primary;
+                                    font-size: Theme.text-caption;
+                                    wrap: word-wrap;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // v1.1.4 Windows Native Hardware & Default-App Defense Card (HVCI / Secure Boot / UCPD)
+            Card {
+                border-color: root.hvci-enabled ? Theme.success : Theme.warning;
+
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        spacing: 12px;
+                        VerticalLayout {
+                            spacing: 3px;
+                            horizontal-stretch: 1;
+                            Text {
+                                text: I18n.zh ? "Windows 底层硬件与默认程序防线（HVCI / Secure Boot / UCPD）"
+                                              : "Windows Hardware & Default-App Baselines (HVCI / Secure Boot / UCPD)";
+                                color: Theme.text-primary;
+                                font-size: Theme.text-h2;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: I18n.zh
+                                    ? "开启内存完整性（HVCI）可借 Windows 硬件虚拟化天然压制老旧 WDK7 RWX 流氓驱动（如 2345 ttmtor.sys）；UCPD 防范流氓软件伪造 UserChoice 哈希抢占默认浏览器。"
+                                    : "Enabling Memory Integrity (HVCI) restricts legacy WDK7 RWX PUP drivers at the hypervisor layer; UCPD protects default browser/file UserChoice hashes.";
+                                color: Theme.text-secondary;
+                                font-size: Theme.text-caption;
+                                wrap: word-wrap;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            SoftButton {
+                                compact: true;
+                                primary: !root.hvci-enabled;
+                                text: I18n.zh ? "打开内核隔离" : "Core Isolation";
+                                clicked => { root.open-core-isolation(); }
+                            }
+                            SoftButton {
+                                compact: true;
+                                text: I18n.zh ? "默认应用设置" : "Default Apps";
+                                clicked => { root.open-default-apps(); }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        PillBadge {
+                            text: root.hvci-enabled
+                                ? (I18n.zh ? "HVCI 内存完整性: 已开启" : "HVCI Memory Integrity: ON")
+                                : (I18n.zh ? "HVCI 内存完整性: 未开启（建议开启）" : "HVCI Memory Integrity: OFF");
+                            fg: root.hvci-enabled ? Theme.success : Theme.warning;
+                            bg: root.hvci-enabled ? Theme.success-soft : Theme.warning-soft;
+                        }
+                        PillBadge {
+                            text: root.secure-boot-enabled
+                                ? (I18n.zh ? "UEFI 安全启动: 已开启" : "UEFI Secure Boot: ON")
+                                : (I18n.zh ? "UEFI 安全启动: 未开启" : "UEFI Secure Boot: OFF");
+                            fg: root.secure-boot-enabled ? Theme.success : Theme.text-muted;
+                            bg: root.secure-boot-enabled ? Theme.success-soft : Theme.bg-elevated;
+                        }
+                        PillBadge {
+                            text: root.ucpd-enabled
+                                ? (I18n.zh ? "UCPD 默认程序保护: 正常" : "UCPD UserChoice Guard: ON")
+                                : (I18n.zh ? "UCPD 默认程序保护: 未启用" : "UCPD UserChoice Guard: OFF");
+                            fg: root.ucpd-enabled ? Theme.success : Theme.warning;
+                            bg: root.ucpd-enabled ? Theme.success-soft : Theme.warning-soft;
+                        }
+                    }
+                }
+            }
 
             // External Rules Card
             Card {
@@ -159,7 +368,7 @@ export component SettingsPage inherits Rectangle {
                 }
             }
 
-            // Daemon / Service Management Card
+            // System Service Status Card (Installer-only model)
             Card {
                 VerticalLayout {
                     padding: 16px;
@@ -170,52 +379,48 @@ export component SettingsPage inherits Rectangle {
                         VerticalLayout {
                             spacing: 3px;
                             Text {
-                                text: I18n.zh ? "后台守护与系统服务" : "Background Daemon & Windows Service";
+                                text: I18n.zh ? "系统服务与数据目录（ZeroPUPGuardSvc）" : "Windows Service & Data Directory";
                                 color: Theme.text-primary;
                                 font-size: Theme.text-h2;
                                 font-weight: 700;
                             }
                             Text {
-                                text: root.service-mode
-                                    ? (I18n.zh ? "当前运行于 Windows 系统服务模式（ZeroPUPGuardSvc）" : "Running as Windows Service (ZeroPUPGuardSvc)")
-                                    : (I18n.zh ? "当前运行于零残留绿色便携模式" : "Running in zero-residue Portable Mode");
-                                color: Theme.text-secondary;
+                                text: root.data-dir != "" ? root.data-dir : "C:\\ProgramData\\ZeroPUP";
+                                color: Theme.text-muted;
+                                font-family: Theme.font-mono;
                                 font-size: Theme.text-caption;
                             }
                         }
-                        SoftButton {
-                            compact: true;
-                            icon-name: "folder";
-                            text: I18n.zh ? "打开数据目录" : "Data Folder";
-                            clicked => { root.open-data-folder(); }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            SoftButton {
+                                compact: true;
+                                icon-name: "folder";
+                                text: I18n.zh ? "打开数据目录" : "Data Folder";
+                                clicked => { root.open-data-folder(); }
+                            }
+                            if !root.connected : SoftButton {
+                                compact: true;
+                                primary: true;
+                                text: I18n.btn-start-service;
+                                clicked => { root.start-service(); }
+                            }
+                            if root.connected || root.service-running : SoftButton {
+                                compact: true;
+                                danger: true;
+                                text: I18n.zh ? "停止服务" : "Stop Service";
+                                clicked => { root.stop-service(); }
+                            }
                         }
                     }
 
-                    HorizontalLayout {
-                        spacing: 8px;
-                        if !root.connected : SoftButton {
-                            primary: true;
-                            text: I18n.btn-start-portable;
-                            clicked => { root.start-portable-guard(); }
-                        }
-                        if !root.service-installed : SoftButton {
-                            text: I18n.btn-install-service;
-                            clicked => { root.install-service(); }
-                        }
-                        if root.service-installed && !root.service-running : SoftButton {
-                            primary: true;
-                            text: I18n.btn-start-service;
-                            clicked => { root.start-service(); }
-                        }
-                        if root.service-installed && root.service-running : SoftButton {
-                            text: I18n.zh ? "停止系统服务" : "Stop Service";
-                            clicked => { root.stop-service(); }
-                        }
-                        if root.service-installed : SoftButton {
-                            danger: true;
-                            text: I18n.zh ? "卸载系统服务" : "Uninstall Service";
-                            clicked => { root.uninstall-service(); }
-                        }
+                    Text {
+                        text: I18n.zh
+                            ? "ZeroPUP 仅以受保护的 Windows 系统服务形态运行。如需卸载或升级，请直接通过「Windows 设置 → 应用」或运行新版官方安装包（自动完成安全解锁与无损升级）。"
+                            : "ZeroPUP runs exclusively as a hardened Windows Service. To upgrade or uninstall cleanly, run the official installer or use Windows Settings → Apps.";
+                        color: Theme.text-secondary;
+                        font-size: Theme.text-caption;
+                        wrap: word-wrap;
                     }
                 }
             }

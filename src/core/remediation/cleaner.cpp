@@ -1,44 +1,135 @@
 #include "core/remediation/cleaner.h"
 #include "common/logger.h"
 #include "common/paths.h"
+#include "core/inspect/codesign.h"
 #include "core/inspect/lnk_parser.h"
 
 #include <windows.h>
+#include <aclapi.h>
 #include <comdef.h>
 #include <psapi.h>
+#include <sddl.h>
 #include <taskschd.h>
 #include <tlhelp32.h>
 
+#include <algorithm>
 #include <filesystem>
+#include <unordered_set>
 
 namespace zeropup {
 
 namespace {
 
-int terminateProcessesByPathOrPid(const std::wstring &targetPath, uint32_t targetPid)
+using NtSuspendProcessFn = LONG(NTAPI *)(HANDLE ProcessHandle);
+
+// Hard-coded immutable OS class filter allowlist (BSOD protection: NEVER remove these!)
+const std::vector<std::string> &immutableProtectedFiltersLower()
 {
-    int killed = 0;
+    static const std::vector<std::string> kProtected = {
+        "partmgr", "volsnap", "fvevol", "iorate", "rdyboost", "hwpolicy",
+        "kbdclass", "mouclass", "disk", "fltmgr", "ehstortcgdrv", "storahci",
+        "stornvme", "classpnp", "usbccgp", "usbhub", "usbhub3", "ndis",
+        "vmkbd", "vmmouse", "i8042prt"
+    };
+    return kProtected;
+}
+
+static constexpr const wchar_t *kWatchedClassGuids[] = {
+    L"{4d36e967-e325-11ce-bfc1-08002be10318}",
+    L"{71a27cdd-812a-11d0-bec7-08002be2092f}",
+    L"{4d36e96b-e325-11ce-bfc1-08002be10318}",
+    L"{4d36e96f-e325-11ce-bfc1-08002be10318}",
+    L"{4d36e972-e325-11ce-bfc1-08002be10318}",
+    L"{36fc9e60-c465-11cf-8056-444553540000}",
+};
+
+bool enablePrivilege(const wchar_t *privName)
+{
+    HANDLE hToken = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hToken)) {
+        return false;
+    }
+    LUID luid {};
+    bool ok = false;
+    if (LookupPrivilegeValueW(nullptr, privName, &luid)) {
+        TOKEN_PRIVILEGES tp {};
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Luid = luid;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        ok = AdjustTokenPrivileges(hToken, FALSE, &tp, sizeof(tp), nullptr, nullptr) != FALSE
+                && GetLastError() == ERROR_SUCCESS;
+    }
+    CloseHandle(hToken);
+    return ok;
+}
+
+void enableTier1TakeoverPrivileges()
+{
+    enablePrivilege(SE_DEBUG_NAME);
+    enablePrivilege(SE_TAKE_OWNERSHIP_NAME);
+    enablePrivilege(SE_RESTORE_NAME);
+    enablePrivilege(SE_BACKUP_NAME);
+}
+
+bool isDedicatedPupFolder(const std::wstring &dirPath)
+{
+    std::wstring low = toLowerWide(normalizePath(dirPath));
+    if (low.size() < 6) return false;
+    // Never group-kill shared/system/user root directories
+    static constexpr const wchar_t *kSharedRoots[] = {
+        L"\\windows", L"\\system32", L"\\syswow64", L"\\downloads", L"\\desktop",
+        L"\\temp", L"\\program files", L"\\program files (x86)", L"\\programdata",
+        L"\\common files", L"\\zeropup"
+    };
+    for (const wchar_t *r : kSharedRoots) {
+        if (low.ends_with(r) || low.find(L"\\windows\\") != std::wstring::npos) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Tier 1: Freeze entire related PUP process group first (via NtSuspendProcess) to defeat
+// dual-process cross-respawn watchdogs, then batch-terminate every suspended process.
+int freezeAndTerminateProcessGroup(const std::wstring &targetPath, uint32_t targetPid)
+{
+    enablePrivilege(SE_DEBUG_NAME);
     const std::wstring normTarget = toLowerWide(normalizePath(targetPath));
+    std::wstring parentDirLower;
+    if (!normTarget.empty()) {
+        std::filesystem::path p(normTarget);
+        if (p.has_parent_path()) {
+            std::wstring par = p.parent_path().wstring();
+            if (isDedicatedPupFolder(par)) {
+                parentDirLower = toLowerWide(par) + L"\\";
+            }
+        }
+    }
 
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) {
         return 0;
     }
+
+    std::vector<DWORD> matchedPids;
     PROCESSENTRY32W pe {};
     pe.dwSize = sizeof(pe);
     if (Process32FirstW(snap, &pe)) {
         do {
-            if (pe.th32ProcessID == 0 || pe.th32ProcessID == GetCurrentProcessId()) {
+            if (pe.th32ProcessID <= 4 || pe.th32ProcessID == GetCurrentProcessId()) {
                 continue;
             }
             bool match = (targetPid != 0 && pe.th32ProcessID == targetPid);
-            if (!match && !normTarget.empty()) {
+            if (!match && (!normTarget.empty() || !parentDirLower.empty())) {
                 HANDLE hQuery = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
                 if (hQuery) {
                     wchar_t buf[MAX_PATH * 2] = {};
                     DWORD sz = MAX_PATH * 2;
                     if (QueryFullProcessImageNameW(hQuery, 0, buf, &sz)) {
-                        if (toLowerWide(normalizePath(buf)) == normTarget) {
+                        std::wstring imgLow = toLowerWide(normalizePath(buf));
+                        if (!normTarget.empty() && imgLow == normTarget) {
+                            match = true;
+                        } else if (!parentDirLower.empty() && imgLow.starts_with(parentDirLower)) {
                             match = true;
                         }
                     }
@@ -46,38 +137,199 @@ int terminateProcessesByPathOrPid(const std::wstring &targetPath, uint32_t targe
                 }
             }
             if (match) {
-                HANDLE hTerm = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pe.th32ProcessID);
-                if (hTerm) {
-                    if (TerminateProcess(hTerm, 1)) {
-                        WaitForSingleObject(hTerm, 1500);
-                        ++killed;
-                    }
-                    CloseHandle(hTerm);
-                }
+                matchedPids.push_back(pe.th32ProcessID);
             }
         } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
+    if (matchedPids.empty()) return 0;
+
+    // Phase 1: Suspend ALL matched processes first so watchdogs cannot respawn siblings
+    auto fnSuspend = reinterpret_cast<NtSuspendProcessFn>(
+            GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSuspendProcess"));
+    if (fnSuspend) {
+        for (DWORD pid : matchedPids) {
+            HANDLE hSusp = OpenProcess(PROCESS_SUSPEND_RESUME, FALSE, pid);
+            if (hSusp) {
+                fnSuspend(hSusp);
+                CloseHandle(hSusp);
+            }
+        }
+    }
+
+    // Phase 2: Batch terminate all frozen processes
+    int killed = 0;
+    for (DWORD pid : matchedPids) {
+        HANDLE hTerm = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+        if (hTerm) {
+            if (TerminateProcess(hTerm, 1)) {
+                WaitForSingleObject(hTerm, 1500);
+                ++killed;
+            }
+            CloseHandle(hTerm);
+        }
+    }
     return killed;
+}
+
+bool parseRegistryLoc(const std::wstring &location, HKEY &outRoot, std::wstring &outSubKey)
+{
+    if (location.starts_with(L"HKCU\\")) {
+        outRoot = HKEY_CURRENT_USER;
+        outSubKey = location.substr(5);
+        return true;
+    }
+    if (location.starts_with(L"HKLM\\")) {
+        outRoot = HKEY_LOCAL_MACHINE;
+        outSubKey = location.substr(5);
+        return true;
+    }
+    if (location.starts_with(L"HKU\\")) {
+        outRoot = HKEY_USERS;
+        outSubKey = location.substr(4);
+        return true;
+    }
+    return false;
+}
+
+// Tier 1: Open a registry key; if ACL-locked by a PUP, take ownership to Administrators & unlock DACL.
+HKEY openRegKeyWithTakeover(HKEY root, const std::wstring &subKey, REGSAM desiredAccess)
+{
+    HKEY hKey = nullptr;
+    LONG rc = RegOpenKeyExW(root, subKey.c_str(), 0, desiredAccess, &hKey);
+    if (rc == ERROR_SUCCESS) {
+        return hKey;
+    }
+    if (rc != ERROR_ACCESS_DENIED) {
+        return nullptr;
+    }
+
+    enableTier1TakeoverPrivileges();
+    HKEY hOwner = nullptr;
+    if (RegOpenKeyExW(root, subKey.c_str(), 0, WRITE_OWNER, &hOwner) == ERROR_SUCCESS) {
+        SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
+        PSID adminSid = nullptr;
+        if (AllocateAndInitializeSid(&ntAuth, 2, SECURITY_BUILTIN_DOMAIN_RID,
+                    DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &adminSid)) {
+            SECURITY_DESCRIPTOR sd {};
+            if (InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION)
+                    && SetSecurityDescriptorOwner(&sd, adminSid, FALSE)) {
+                RegSetKeySecurity(hOwner, OWNER_SECURITY_INFORMATION, &sd);
+            }
+            FreeSid(adminSid);
+        }
+        RegCloseKey(hOwner);
+    }
+
+    HKEY hDac = nullptr;
+    if (RegOpenKeyExW(root, subKey.c_str(), 0, WRITE_DAC, &hDac) == ERROR_SUCCESS) {
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    L"D:(A;OICI;KA;;;SY)(A;OICI;KA;;;BA)", SDDL_REVISION_1, &sd, nullptr)) {
+            RegSetKeySecurity(hDac, DACL_SECURITY_INFORMATION, sd);
+            LocalFree(sd);
+        }
+        RegCloseKey(hDac);
+    }
+
+    if (RegOpenKeyExW(root, subKey.c_str(), 0, desiredAccess, &hKey) == ERROR_SUCCESS) {
+        return hKey;
+    }
+    return nullptr;
+}
+
+bool unlockFileOwnershipForQuarantine(const std::wstring &filePath)
+{
+    enableTier1TakeoverPrivileges();
+    SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
+    PSID adminSid = nullptr;
+    if (!AllocateAndInitializeSid(&ntAuth, 2, SECURITY_BUILTIN_DOMAIN_RID,
+                DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &adminSid)) {
+        return false;
+    }
+    std::wstring mutablePath = filePath;
+    SetNamedSecurityInfoW(mutablePath.data(), SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION, adminSid, nullptr, nullptr, nullptr);
+    FreeSid(adminSid);
+
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    bool ok = false;
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                L"D:(A;;FA;;;SY)(A;;FA;;;BA)", SDDL_REVISION_1, &sd, nullptr)) {
+        PACL dacl = nullptr;
+        BOOL present = FALSE, defaulted = FALSE;
+        if (GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) && present) {
+            ok = SetNamedSecurityInfoW(mutablePath.data(), SE_FILE_OBJECT,
+                         DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+                         nullptr, nullptr, dacl, nullptr)
+                    == ERROR_SUCCESS;
+        }
+        LocalFree(sd);
+    }
+    SetFileAttributesW(filePath.c_str(), FILE_ATTRIBUTE_NORMAL);
+    return ok;
+}
+
+bool readRegString(HKEY hKey, const wchar_t *valName, std::wstring &out, DWORD &outType)
+{
+    DWORD cb = 0;
+    if (RegQueryValueExW(hKey, valName, nullptr, &outType, nullptr, &cb) != ERROR_SUCCESS
+            || (outType != REG_SZ && outType != REG_EXPAND_SZ) || cb == 0) {
+        return false;
+    }
+    std::wstring buf(cb / sizeof(wchar_t) + 1, L'\0');
+    if (RegQueryValueExW(hKey, valName, nullptr, &outType, reinterpret_cast<LPBYTE>(buf.data()), &cb)
+            != ERROR_SUCCESS) {
+        return false;
+    }
+    buf.resize(cb / sizeof(wchar_t));
+    while (!buf.empty() && buf.back() == L'\0') buf.pop_back();
+    out = std::move(buf);
+    return true;
+}
+
+std::vector<std::wstring> readRegMultiSz(HKEY hKey, const wchar_t *valName)
+{
+    std::vector<std::wstring> out;
+    DWORD type = 0;
+    DWORD cb = 0;
+    if (RegQueryValueExW(hKey, valName, nullptr, &type, nullptr, &cb) != ERROR_SUCCESS
+            || (type != REG_MULTI_SZ && type != REG_SZ) || cb < sizeof(wchar_t)) {
+        return out;
+    }
+    std::vector<wchar_t> buf(cb / sizeof(wchar_t) + 2, L'\0');
+    if (RegQueryValueExW(hKey, valName, nullptr, &type, reinterpret_cast<LPBYTE>(buf.data()), &cb)
+            != ERROR_SUCCESS) {
+        return out;
+    }
+    const wchar_t *p = buf.data();
+    while (*p != L'\0') {
+        std::wstring s(p);
+        if (!s.empty()) out.push_back(s);
+        p += s.size() + 1;
+    }
+    return out;
+}
+
+std::wstring joinWithNewline(const std::vector<std::wstring> &items)
+{
+    std::wstring out;
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) out += L"\n";
+        out += items[i];
+    }
+    return out;
 }
 
 bool removeRegistryRunValue(const std::wstring &location, const std::wstring &valueName)
 {
     HKEY root = nullptr;
     std::wstring subKey;
-    if (location.starts_with(L"HKCU\\")) {
-        root = HKEY_CURRENT_USER;
-        subKey = location.substr(5);
-    } else if (location.starts_with(L"HKLM\\")) {
-        root = HKEY_LOCAL_MACHINE;
-        subKey = location.substr(5);
-    } else {
+    if (!parseRegistryLoc(location, root, subKey)) {
         return false;
     }
-    HKEY hKey = nullptr;
-    if (RegOpenKeyExW(root, subKey.c_str(), 0, KEY_SET_VALUE, &hKey) != ERROR_SUCCESS) {
-        return false;
-    }
+    HKEY hKey = openRegKeyWithTakeover(root, subKey, KEY_SET_VALUE);
+    if (!hKey) return false;
     LONG rc = RegDeleteValueW(hKey, valueName.c_str());
     RegCloseKey(hKey);
     return rc == ERROR_SUCCESS;
@@ -85,32 +337,182 @@ bool removeRegistryRunValue(const std::wstring &location, const std::wstring &va
 
 bool removeIfeoDebugger(const std::wstring &subKeyPath)
 {
-    HKEY hKey = nullptr;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, subKeyPath.c_str(), 0, KEY_SET_VALUE, &hKey) != ERROR_SUCCESS) {
-        return false;
-    }
+    HKEY hKey = openRegKeyWithTakeover(HKEY_LOCAL_MACHINE, subKeyPath, KEY_SET_VALUE);
+    if (!hKey) return false;
     LONG rc = RegDeleteValueW(hKey, L"Debugger");
     RegCloseKey(hKey);
     return rc == ERROR_SUCCESS;
 }
 
-bool disableAndDeleteService(const std::wstring &serviceName)
+struct ServiceRemovalResult {
+    bool existed = false;
+    bool disabledOk = false;
+    bool deletedOk = false;
+};
+
+// Tier 1: Stop, disable (Start=4), and delete service/driver — taking Service ownership if ACL-locked.
+ServiceRemovalResult takeServiceOwnershipAndDisableDelete(const std::wstring &serviceName)
 {
+    ServiceRemovalResult res;
+    if (serviceName.empty()) return res;
+
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!scm) return false;
+    if (!scm) return res;
+
     SC_HANDLE svc = OpenServiceW(scm, serviceName.c_str(), SERVICE_STOP | SERVICE_CHANGE_CONFIG | DELETE);
+    if (!svc && GetLastError() == ERROR_ACCESS_DENIED) {
+        enableTier1TakeoverPrivileges();
+        SC_HANDLE svcOwn = OpenServiceW(scm, serviceName.c_str(), WRITE_OWNER);
+        if (svcOwn) {
+            SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
+            PSID adminSid = nullptr;
+            if (AllocateAndInitializeSid(&ntAuth, 2, SECURITY_BUILTIN_DOMAIN_RID,
+                        DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &adminSid)) {
+                SECURITY_DESCRIPTOR sd {};
+                if (InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION)
+                        && SetSecurityDescriptorOwner(&sd, adminSid, FALSE)) {
+                    SetServiceObjectSecurity(svcOwn, OWNER_SECURITY_INFORMATION, &sd);
+                }
+                FreeSid(adminSid);
+            }
+            CloseServiceHandle(svcOwn);
+        }
+        SC_HANDLE svcDac = OpenServiceW(scm, serviceName.c_str(), WRITE_DAC);
+        if (svcDac) {
+            PSECURITY_DESCRIPTOR sd = nullptr;
+            if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        L"D:(A;;GA;;;SY)(A;;GA;;;BA)", SDDL_REVISION_1, &sd, nullptr)) {
+                SetServiceObjectSecurity(svcDac, DACL_SECURITY_INFORMATION, sd);
+                LocalFree(sd);
+            }
+            CloseServiceHandle(svcDac);
+        }
+        svc = OpenServiceW(scm, serviceName.c_str(), SERVICE_STOP | SERVICE_CHANGE_CONFIG | DELETE);
+    }
+
     if (!svc) {
         CloseServiceHandle(scm);
-        return false;
+        return res;
     }
+
+    res.existed = true;
     SERVICE_STATUS st {};
     ControlService(svc, SERVICE_CONTROL_STOP, &st);
-    ChangeServiceConfigW(svc, SERVICE_NO_CHANGE, SERVICE_DISABLED, SERVICE_NO_CHANGE,
-            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
-    bool deleted = DeleteService(svc) != FALSE;
+    res.disabledOk = ChangeServiceConfigW(svc, SERVICE_NO_CHANGE, SERVICE_DISABLED, SERVICE_NO_CHANGE,
+                             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr)
+            != FALSE;
+    res.deletedOk = DeleteService(svc) != FALSE;
     CloseServiceHandle(svc);
     CloseServiceHandle(scm);
-    return deleted;
+
+    // Fallback direct registry Start=4 if SCM ChangeServiceConfigW failed on a broken driver entry
+    if (!res.disabledOk) {
+        std::wstring svcReg = L"SYSTEM\\CurrentControlSet\\Services\\" + serviceName;
+        if (HKEY hKey = openRegKeyWithTakeover(HKEY_LOCAL_MACHINE, svcReg, KEY_SET_VALUE)) {
+            DWORD disabledVal = SERVICE_DISABLED;
+            res.disabledOk = RegSetValueExW(hKey, L"Start", 0, REG_DWORD,
+                                     reinterpret_cast<const BYTE *>(&disabledVal), sizeof(DWORD))
+                    == ERROR_SUCCESS;
+            RegCloseKey(hKey);
+        }
+    }
+    return res;
+}
+
+bool removeFilterFromClassKey(const std::wstring &classKeyLoc, const std::wstring &valName,
+        const std::wstring &filterName, QuarantineVault &vault, const DetectionHit &hit)
+{
+    HKEY root = nullptr;
+    std::wstring subKey;
+    if (!parseRegistryLoc(classKeyLoc, root, subKey)) {
+        return false;
+    }
+    HKEY hKey = openRegKeyWithTakeover(root, subKey, KEY_READ | KEY_SET_VALUE);
+    if (!hKey) return false;
+
+    auto current = readRegMultiSz(hKey, valName.c_str());
+    std::vector<std::wstring> remaining;
+    if (!Cleaner::spliceMultiSzFilter(current, filterName, immutableProtectedFiltersLower(), remaining)) {
+        RegCloseKey(hKey);
+        return false;
+    }
+
+    vault.recordRegistryBackup(hit, classKeyLoc, valName, REG_MULTI_SZ, joinWithNewline(current));
+
+    auto buf = Cleaner::buildMultiSzBuffer(remaining);
+    LONG rc = RegSetValueExW(hKey, valName.c_str(), 0, REG_MULTI_SZ,
+            reinterpret_cast<const BYTE *>(buf.data()),
+            static_cast<DWORD>(buf.size() * sizeof(wchar_t)));
+    RegCloseKey(hKey);
+    return rc == ERROR_SUCCESS;
+}
+
+int scrubFilterFromAllWatchedClasses(
+        const std::wstring &filterName, QuarantineVault &vault, const DetectionHit &hit)
+{
+    if (filterName.empty()) return 0;
+    int removed = 0;
+    for (const wchar_t *guid : kWatchedClassGuids) {
+        std::wstring loc = std::wstring(L"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Class\\") + guid;
+        for (const wchar_t *v : { L"UpperFilters", L"LowerFilters" }) {
+            if (removeFilterFromClassKey(loc, v, filterName, vault, hit)) {
+                ++removed;
+            }
+        }
+    }
+    return removed;
+}
+
+std::vector<std::wstring> readPendingFileRenameOps()
+{
+    std::vector<std::wstring> ops;
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager",
+                0, KEY_READ, &hKey)
+            != ERROR_SUCCESS) {
+        return ops;
+    }
+    DWORD type = 0;
+    DWORD cb = 0;
+    if (RegQueryValueExW(hKey, L"PendingFileRenameOperations", nullptr, &type, nullptr, &cb)
+                    == ERROR_SUCCESS
+            && type == REG_MULTI_SZ && cb >= sizeof(wchar_t)) {
+        std::vector<wchar_t> buf(cb / sizeof(wchar_t) + 2, L'\0');
+        if (RegQueryValueExW(hKey, L"PendingFileRenameOperations", nullptr, &type,
+                    reinterpret_cast<LPBYTE>(buf.data()), &cb)
+                == ERROR_SUCCESS) {
+            // Preserve empty strings (dst == "" denotes deletion in PendingFileRenameOperations pairs!)
+            const size_t totalChars = cb / sizeof(wchar_t);
+            size_t pos = 0;
+            while (pos < totalChars) {
+                if (buf[pos] == L'\0' && (pos + 1 >= totalChars || buf[pos + 1] == L'\0')) {
+                    break;
+                }
+                std::wstring item(&buf[pos]);
+                ops.push_back(item);
+                pos += item.size() + 1;
+            }
+        }
+    }
+    RegCloseKey(hKey);
+    return ops;
+}
+
+bool scheduleBootTimeDelete(const std::wstring &win32Path, std::string &outError)
+{
+    if (!Cleaner::canSafelyScheduleBootDelete(win32Path, outError)) {
+        return false;
+    }
+    auto pending = readPendingFileRenameOps();
+    if (Cleaner::isPathAlreadyQueuedForBootDelete(pending, win32Path)) {
+        return true; // Already queued — avoid duplicate registry bloat
+    }
+    if (!MoveFileExW(win32Path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT)) {
+        outError = "MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT) failed (error "
+                + std::to_string(GetLastError()) + ")";
+        return false;
+    }
+    return true;
 }
 
 bool deleteScheduledTask(const std::wstring &taskFullPath)
@@ -150,6 +552,190 @@ Cleaner::Cleaner(QuarantineVault &vault)
 {
 }
 
+bool Cleaner::spliceMultiSzFilter(const std::vector<std::wstring> &existing,
+        const std::wstring &targetFilter,
+        const std::vector<std::string> &protectedFiltersLower,
+        std::vector<std::wstring> &outRemaining)
+{
+    outRemaining = existing;
+    std::string targetLow = toLowerAscii(wideToUtf8(targetFilter));
+    if (targetLow.empty()) return false;
+
+    // Hard BSOD protection: refuse to remove any protected native Windows filter
+    for (const auto &prot : protectedFiltersLower) {
+        if (targetLow == prot) {
+            return false;
+        }
+    }
+
+    std::vector<std::wstring> next;
+    next.reserve(existing.size());
+    bool removedAny = false;
+    for (const auto &item : existing) {
+        if (toLowerAscii(wideToUtf8(item)) == targetLow) {
+            removedAny = true;
+        } else {
+            next.push_back(item);
+        }
+    }
+    if (removedAny) {
+        outRemaining = std::move(next);
+    }
+    return removedAny;
+}
+
+std::vector<wchar_t> Cleaner::buildMultiSzBuffer(const std::vector<std::wstring> &items)
+{
+    std::vector<wchar_t> buf;
+    for (const auto &s : items) {
+        if (s.empty()) continue;
+        buf.insert(buf.end(), s.begin(), s.end());
+        buf.push_back(L'\0');
+    }
+    if (buf.empty()) {
+        buf.push_back(L'\0');
+    }
+    buf.push_back(L'\0'); // Guaranteed \0\0 termination
+    return buf;
+}
+
+bool Cleaner::isPathAlreadyQueuedForBootDelete(
+        const std::vector<std::wstring> &pendingOps, const std::wstring &win32Path)
+{
+    std::wstring normTarget = toLowerWide(normalizeNtDevicePath(win32Path));
+    if (normTarget.empty()) return false;
+    for (size_t i = 0; i + 1 < pendingOps.size(); i += 2) {
+        if (pendingOps[i + 1].empty()) {
+            std::wstring srcNorm = toLowerWide(normalizeNtDevicePath(pendingOps[i]));
+            if (srcNorm == normTarget) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool Cleaner::canSafelyScheduleBootDelete(const std::wstring &win32Path, std::string &outReason)
+{
+    std::wstring norm = normalizeNtDevicePath(win32Path);
+    if (norm.size() < 4 || norm[1] != L':' || norm[2] != L'\\') {
+        outReason = "Refused boot-time delete: path is not a local Win32 drive path";
+        return false;
+    }
+    std::wstring rootDrive = norm.substr(0, 3);
+    if (GetDriveTypeW(rootDrive.c_str()) != DRIVE_FIXED) {
+        outReason = "Refused boot-time delete: target is not on a local fixed drive";
+        return false;
+    }
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(norm, ec)) {
+        outReason = "Target file does not exist on disk";
+        return false;
+    }
+
+    // Hard safety guardrail: NEVER schedule boot deletion of a validly Microsoft-signed OS binary!
+    auto sig = inspectCodeSignature(norm);
+    std::string signerLow = toLowerAscii(sig.signerName);
+    if (sig.isValid
+            && (signerLow.find("microsoft windows") != std::string::npos
+                    || signerLow.find("microsoft corporation") != std::string::npos)) {
+        outReason = "Refused boot-time delete: target is a validly signed Microsoft OS binary";
+        return false;
+    }
+    return true;
+}
+
+size_t Cleaner::countPendingRebootCleanups()
+{
+    auto ops = readPendingFileRenameOps();
+    size_t count = 0;
+    for (size_t i = 0; i + 1 < ops.size(); i += 2) {
+        if (!ops[i].empty() && ops[i + 1].empty()) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+RemediationResult Cleaner::rollbackHijack(const DetectionHit &hit)
+{
+    RemediationResult res;
+    res.hitId = hit.id;
+
+    // 1. ClassFilterHijack rollback: remove injected rogue filter
+    if (hit.targetKind == TargetKind::ClassFilterHijack) {
+        if (removeFilterFromClassKey(hit.location, hit.valueName, hit.relatedService, m_vault, hit)) {
+            res.success = true;
+            res.summary = "Surgically removed rogue filter '" + wideToUtf8(hit.relatedService)
+                    + "' from " + wideToUtf8(hit.valueName) + ".";
+        } else {
+            res.summary = "Could not remove class filter (protected OS filter or access denied).";
+        }
+        return res;
+    }
+
+    // 2. Service ImagePath / ServiceDll rollback
+    if (hit.targetKind == TargetKind::KernelDriver || hit.targetKind == TargetKind::WindowsService
+            || hit.targetKind == TargetKind::ServiceDllHijack) {
+        std::wstring svcSub = L"SYSTEM\\CurrentControlSet\\Services\\" + hit.location;
+        if (hit.targetKind == TargetKind::ServiceDllHijack) {
+            svcSub += L"\\Parameters";
+        }
+        std::wstring fullLoc = L"HKLM\\" + svcSub;
+        HKEY hKey = openRegKeyWithTakeover(HKEY_LOCAL_MACHINE, svcSub, KEY_READ | KEY_SET_VALUE);
+        if (hKey) {
+            std::wstring curVal;
+            DWORD curType = REG_EXPAND_SZ;
+            if (readRegString(hKey, hit.valueName.c_str(), curVal, curType)) {
+                m_vault.recordRegistryBackup(hit, fullLoc, hit.valueName, curType, curVal);
+            }
+            if (!hit.baselineValue.empty()) {
+                LONG rc = RegSetValueExW(hKey, hit.valueName.c_str(), 0, curType,
+                        reinterpret_cast<const BYTE *>(hit.baselineValue.c_str()),
+                        static_cast<DWORD>((hit.baselineValue.size() + 1) * sizeof(wchar_t)));
+                RegCloseKey(hKey);
+                res.success = (rc == ERROR_SUCCESS);
+                res.summary = res.success
+                        ? ("Rolled back " + wideToUtf8(hit.location) + "\\" + wideToUtf8(hit.valueName)
+                                  + " to pre-hijack baseline.")
+                        : "Failed to write pre-hijack baseline value.";
+                return res;
+            }
+            RegCloseKey(hKey);
+        }
+        return remediate(hit);
+    }
+
+    // 3. RegistryHijack (Winlogon / AppInit_DLLs / AppCertDlls) rollback
+    if (hit.targetKind == TargetKind::RegistryHijack) {
+        HKEY root = nullptr;
+        std::wstring subKey;
+        if (parseRegistryLoc(hit.location, root, subKey)) {
+            if (HKEY hKey = openRegKeyWithTakeover(root, subKey, KEY_READ | KEY_SET_VALUE)) {
+                std::wstring curVal;
+                DWORD curType = REG_SZ;
+                if (readRegString(hKey, hit.valueName.c_str(), curVal, curType)) {
+                    m_vault.recordRegistryBackup(hit, hit.location, hit.valueName, curType, curVal);
+                }
+                if (!hit.baselineValue.empty()) {
+                    LONG rc = RegSetValueExW(hKey, hit.valueName.c_str(), 0, curType,
+                            reinterpret_cast<const BYTE *>(hit.baselineValue.c_str()),
+                            static_cast<DWORD>((hit.baselineValue.size() + 1) * sizeof(wchar_t)));
+                    RegCloseKey(hKey);
+                    res.success = (rc == ERROR_SUCCESS);
+                    res.summary = res.success
+                            ? ("Restored " + wideToUtf8(hit.valueName) + " to clean baseline.")
+                            : "Failed to restore registry baseline.";
+                    return res;
+                }
+                RegCloseKey(hKey);
+            }
+        }
+    }
+
+    return remediate(hit);
+}
+
 RemediationResult Cleaner::remediate(const DetectionHit &hit)
 {
     RemediationResult res;
@@ -173,15 +759,20 @@ RemediationResult Cleaner::remediate(const DetectionHit &hit)
 
     std::string notes;
 
-    // 2. Stop running processes using the target binary
-    int killed = terminateProcessesByPathOrPid(hit.filePath, hit.pid);
-    if (killed > 0) {
-        notes += "Terminated " + std::to_string(killed) + " process(es). ";
-        Sleep(100);
+    // 2. Tier 1: Freeze related PUP process group (NtSuspendProcess) -> batch terminate
+    int killed = 0;
+    if (hit.targetKind != TargetKind::KernelDriver && hit.targetKind != TargetKind::MinifilterDriver) {
+        killed = freezeAndTerminateProcessGroup(hit.filePath, hit.pid);
+        if (killed > 0) {
+            notes += "Froze & terminated " + std::to_string(killed) + " process(es). ";
+            Sleep(120);
+        }
     }
 
-    // 3. Remove persistence handle according to target kind
+    // 3. Remove persistence / hijack handle according to target kind
     bool persistenceRemoved = false;
+    bool driverServiceDisabledOrAbsent = false;
+
     if (hit.targetKind == TargetKind::RegistryRun) {
         persistenceRemoved = removeRegistryRunValue(hit.location, hit.valueName);
         notes += persistenceRemoved ? "Removed startup registry value. " : "Could not remove startup registry value. ";
@@ -189,24 +780,180 @@ RemediationResult Cleaner::remediate(const DetectionHit &hit)
         persistenceRemoved = removeIfeoDebugger(hit.location);
         notes += persistenceRemoved ? "Removed IFEO Debugger hijack. " : "Could not remove IFEO key (admin required). ";
     } else if (hit.targetKind == TargetKind::WindowsService) {
-        persistenceRemoved = disableAndDeleteService(hit.location);
-        notes += persistenceRemoved ? "Disabled & deleted service. " : "Could not delete service (admin required). ";
+        auto sr = takeServiceOwnershipAndDisableDelete(hit.location);
+        persistenceRemoved = sr.disabledOk || sr.deletedOk;
+        notes += persistenceRemoved ? "Disabled & deleted service. " : "Could not delete service (admin/Ring-0 locked). ";
     } else if (hit.targetKind == TargetKind::ScheduledTask) {
         persistenceRemoved = deleteScheduledTask(hit.location);
         notes += persistenceRemoved ? "Deleted scheduled task. " : "Could not delete scheduled task. ";
+    } else if (hit.targetKind == TargetKind::KernelDriver || hit.targetKind == TargetKind::MinifilterDriver) {
+        // Tier 2 atomic driver cleanup order:
+        // (a) Scrub from any Class UpperFilters/LowerFilters first (BSOD protection)
+        int scrubbed = scrubFilterFromAllWatchedClasses(hit.location, m_vault, hit);
+        if (scrubbed > 0) {
+            notes += "Removed driver from " + std::to_string(scrubbed) + " device class filter(s). ";
+        }
+        // (b) Stop, set Start=SERVICE_DISABLED (4), and DeleteService (with ownership takeover)
+        auto sr = takeServiceOwnershipAndDisableDelete(hit.location);
+        driverServiceDisabledOrAbsent = (!sr.existed) || sr.disabledOk;
+        persistenceRemoved = sr.disabledOk || sr.deletedOk || (scrubbed > 0);
+        if (sr.existed) {
+            notes += sr.disabledOk
+                    ? "Disabled driver startup (Start=4) & marked service for deletion. "
+                    : "Failed to disable driver service (may be Ring-0 protected; use Safe Mode Rescue). ";
+        }
+    } else if (hit.targetKind == TargetKind::ClassFilterHijack) {
+        persistenceRemoved = removeFilterFromClassKey(
+                hit.location, hit.valueName, hit.relatedService, m_vault, hit);
+        if (persistenceRemoved) {
+            notes += "Surgically removed rogue filter '" + wideToUtf8(hit.relatedService) + "'. ";
+            auto sr = takeServiceOwnershipAndDisableDelete(hit.relatedService);
+            driverServiceDisabledOrAbsent = (!sr.existed) || sr.disabledOk;
+            if (sr.disabledOk) notes += "Disabled backing rogue driver service. ";
+        } else {
+            notes += "Refused or failed to modify class filter (protected OS filter or access denied). ";
+        }
+    } else if (hit.targetKind == TargetKind::ServiceDllHijack) {
+        if (!hit.baselineValue.empty()) {
+            return rollbackHijack(hit);
+        }
+        auto sr = takeServiceOwnershipAndDisableDelete(hit.location);
+        persistenceRemoved = sr.disabledOk || sr.deletedOk;
+        driverServiceDisabledOrAbsent = (!sr.existed) || sr.disabledOk;
+        notes += persistenceRemoved ? "Disabled & removed hijacked svchost service. "
+                                    : "Could not disable svchost service. ";
+    } else if (hit.targetKind == TargetKind::RegistryHijack) {
+        std::string valLow = toLowerAscii(wideToUtf8(hit.valueName));
+        std::string locLow = toLowerAscii(wideToUtf8(hit.location));
+        HKEY root = nullptr;
+        std::wstring subKey;
+        if (parseRegistryLoc(hit.location, root, subKey)) {
+            if (HKEY hKey = openRegKeyWithTakeover(root, subKey, KEY_READ | KEY_SET_VALUE)) {
+                std::wstring curVal;
+                DWORD curType = REG_SZ;
+                if (readRegString(hKey, hit.valueName.c_str(), curVal, curType)) {
+                    m_vault.recordRegistryBackup(hit, hit.location, hit.valueName, curType, curVal);
+                }
+                if (locLow.find("\\winlogon") != std::string::npos
+                        && (valLow == "shell" || valLow == "userinit")) {
+                    // Never leave Winlogon Shell or Userinit empty! Always restore safe OS default.
+                    std::wstring safeDefault = !hit.baselineValue.empty()
+                            ? hit.baselineValue
+                            : (valLow == "shell" ? L"explorer.exe" : L"C:\\Windows\\system32\\userinit.exe,");
+                    persistenceRemoved = RegSetValueExW(hKey, hit.valueName.c_str(), 0, REG_SZ,
+                                                 reinterpret_cast<const BYTE *>(safeDefault.c_str()),
+                                                 static_cast<DWORD>((safeDefault.size() + 1) * sizeof(wchar_t)))
+                            == ERROR_SUCCESS;
+                    notes += persistenceRemoved ? "Restored Winlogon value to clean Windows default. "
+                                                : "Failed to restore Winlogon value. ";
+                } else if (valLow == "appinit_dlls") {
+                    wchar_t emptyStr[1] = { L'\0' };
+                    DWORD zero = 0;
+                    bool ok1 = RegSetValueExW(hKey, L"AppInit_DLLs", 0, REG_SZ,
+                                       reinterpret_cast<const BYTE *>(emptyStr), sizeof(wchar_t))
+                            == ERROR_SUCCESS;
+                    RegSetValueExW(hKey, L"LoadAppInit_DLLs", 0, REG_DWORD,
+                            reinterpret_cast<const BYTE *>(&zero), sizeof(DWORD));
+                    persistenceRemoved = ok1;
+                    notes += persistenceRemoved ? "Cleared AppInit_DLLs & disabled LoadAppInit_DLLs. "
+                                                : "Failed to clear AppInit_DLLs. ";
+                } else {
+                    persistenceRemoved = RegDeleteValueW(hKey, hit.valueName.c_str()) == ERROR_SUCCESS;
+                    notes += persistenceRemoved ? "Deleted rogue registry hijack value. "
+                                                : "Failed to delete registry value. ";
+                }
+                RegCloseKey(hKey);
+            }
+        }
+    } else if (hit.targetKind == TargetKind::ComHijack) {
+        HKEY root = nullptr;
+        std::wstring subKey;
+        if (parseRegistryLoc(hit.location, root, subKey)) {
+            if (HKEY hKey = openRegKeyWithTakeover(root, subKey, KEY_READ | KEY_SET_VALUE)) {
+                std::wstring curVal;
+                DWORD curType = REG_SZ;
+                if (readRegString(hKey, L"", curVal, curType)) {
+                    m_vault.recordRegistryBackup(hit, hit.location, L"", curType, curVal);
+                }
+                RegCloseKey(hKey);
+            }
+            // Delete the per-user InprocServer32/LocalServer32 override so Windows falls back to HKLM
+            persistenceRemoved = RegDeleteTreeW(root, subKey.c_str()) == ERROR_SUCCESS;
+            notes += persistenceRemoved ? "Removed per-user COM CLSID hijack override. "
+                                        : "Failed to remove COM hijack key. ";
+        }
+    } else if (hit.targetKind == TargetKind::AmsiTamper) {
+        std::string valLow = toLowerAscii(wideToUtf8(hit.valueName));
+        HKEY root = nullptr;
+        std::wstring subKey;
+        if (parseRegistryLoc(hit.location, root, subKey)) {
+            if (valLow == "amsienable") {
+                if (HKEY hKey = openRegKeyWithTakeover(root, subKey, KEY_READ | KEY_SET_VALUE)) {
+                    m_vault.recordRegistryBackup(hit, hit.location, L"AmsiEnable", REG_DWORD, L"0");
+                    DWORD one = 1;
+                    persistenceRemoved = RegSetValueExW(hKey, L"AmsiEnable", 0, REG_DWORD,
+                                                 reinterpret_cast<const BYTE *>(&one), sizeof(one))
+                            == ERROR_SUCCESS;
+                    RegCloseKey(hKey);
+                    notes += persistenceRemoved ? "Restored WSH AmsiEnable=1. "
+                                                : "Failed to restore AmsiEnable. ";
+                }
+            } else {
+                persistenceRemoved = RegDeleteTreeW(root, subKey.c_str()) == ERROR_SUCCESS;
+                notes += persistenceRemoved ? "Removed rogue AMSI registry hijack key. "
+                                            : "Failed to remove AMSI hijack key. ";
+            }
+        }
+    } else if (hit.targetKind == TargetKind::UserChoiceHijack) {
+        // Never forge Microsoft UserChoice hashes (UCPD compliant) — guide user to Windows Default Apps.
+        persistenceRemoved = false;
+        notes += "UserChoice is OS hash-protected (UCPD compliant). Please restore via Windows Settings -> Default Apps. ";
     }
 
-    // 4. Quarantine underlying file if it exists
+    // 4. Quarantine underlying binary (with Tier 1 NTFS ownership takeover & Tier 2 boot-time fallback)
     std::error_code ec;
-    if (!hit.filePath.empty() && std::filesystem::is_regular_file(hit.filePath, ec)) {
+    const bool hasFile = !hit.filePath.empty() && std::filesystem::is_regular_file(hit.filePath, ec);
+    const bool isWinlogonRestore = (hit.targetKind == TargetKind::RegistryHijack
+            && toLowerAscii(wideToUtf8(hit.location)).find("\\winlogon") != std::string::npos);
+
+    if (hasFile && !isWinlogonRestore) {
         std::string qErr;
-        if (auto q = m_vault.quarantineFile(hit, qErr)) {
+        auto q = m_vault.quarantineFile(hit, qErr);
+        if (!q) {
+            // Tier 1 retry: take NTFS ownership & unlock ACL in case PUP locked file permissions
+            if (unlockFileOwnershipForQuarantine(hit.filePath)) {
+                q = m_vault.quarantineFile(hit, qErr);
+            }
+        }
+
+        if (q) {
             res.quarantineId = q->id;
             res.success = true;
             notes += "File moved to quarantine (" + q->id + ").";
         } else {
-            res.success = persistenceRemoved;
-            notes += "Quarantine warning: " + qErr;
+            // Tier 2 Boot-Time Cleanup fallback for in-memory locked drivers/DLLs:
+            // For kernel drivers, ONLY schedule boot deletion if service is confirmed DISABLED!
+            const bool isDriver = (hit.targetKind == TargetKind::KernelDriver
+                    || hit.targetKind == TargetKind::MinifilterDriver
+                    || hit.targetKind == TargetKind::ClassFilterHijack);
+            const bool allowedToQueue = !isDriver || driverServiceDisabledOrAbsent;
+
+            std::string bootErr;
+            if (allowedToQueue && scheduleBootTimeDelete(hit.filePath, bootErr)) {
+                std::string snapErr;
+                if (auto snap = m_vault.quarantineFileCopySnapshot(hit, snapErr)) {
+                    res.quarantineId = snap->id;
+                }
+                res.rebootRequired = true;
+                res.success = true;
+                notes += "File locked in memory — disabled startup & scheduled boot-time deletion (reboot required).";
+            } else {
+                res.success = persistenceRemoved;
+                notes += "Quarantine warning: " + qErr;
+                if (!bootErr.empty()) {
+                    notes += " (" + bootErr + ")";
+                }
+            }
         }
     } else {
         res.success = persistenceRemoved || (killed > 0);

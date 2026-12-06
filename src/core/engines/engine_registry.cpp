@@ -1,6 +1,7 @@
 #include "core/engines/engine_registry.h"
 #include "common/paths.h"
 #include "common/sha256.h"
+#include "core/engines/driver_registry_detector.h"
 #include "core/engines/persistence_detector.h"
 #include "core/engines/pup_metadata_detector.h"
 #include "core/engines/pup_signature_detector.h"
@@ -55,7 +56,8 @@ EngineRegistry::EngineRegistry(RuleStore &rules, Allowlist &allowlist)
         m_enabled[eid] = defaultOn;
     };
 
-    // Active PUP engines (Phase 1-2)
+    // Active PUP & Deep Hijack engines (v1.1.2)
+    add(std::make_unique<DriverAndRegistryDetector>(), true);
     add(std::make_unique<PupSignatureDetector>(), true);
     add(std::make_unique<PupMetadataDetector>(), true);
     add(std::make_unique<PersistenceDetector>(), true);
@@ -136,11 +138,66 @@ std::optional<DetectionHit> EngineRegistry::inspectTarget(const ScanTarget &targ
             if (!ctx.signature.signerName.empty() && m_allowlist.isSignerAllowed(ctx.signature.signerName)) {
                 return std::nullopt;
             }
+            if (ctx.signature.isValid && !ctx.signature.isWhqlThirdParty
+                    && m_rules.isMicrosoftSigner(ctx.signature.signerName)) {
+                ctx.isMicrosoftSigned = true;
+            }
             if (ctx.signature.isValid && m_rules.isTrustedSigner(ctx.signature.signerName)) {
                 ctx.signatureTrusted = true;
             }
-            if (!ctx.signatureTrusted) {
+            // If any primary or nested signer matches a known PUP vendor, revoke trusted bypass
+            // (prevents PUP binaries carrying a nested WHQL cert from skipping heuristics).
+            if (ctx.signatureTrusted) {
+                auto checkPup = [&](const std::string &s) -> bool {
+                    std::string low = toLowerAscii(s);
+                    for (const auto &r : ctx.rules.pupSigners) {
+                        if (!r.matchContainsLower.empty() && low.find(r.matchContainsLower) != std::string::npos) {
+                            return true;
+                        }
+                    }
+                    for (const auto &r : ctx.rules.pupDriverSigners) {
+                        if (!r.matchContainsLower.empty() && low.find(r.matchContainsLower) != std::string::npos) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                if (!ctx.signature.allSignerNames.empty()) {
+                    for (const auto &s : ctx.signature.allSignerNames) {
+                        if (checkPup(s)) {
+                            ctx.signatureTrusted = false;
+                            break;
+                        }
+                    }
+                } else if (!ctx.signature.signerName.empty() && checkPup(ctx.signature.signerName)) {
+                    ctx.signatureTrusted = false;
+                }
+            }
+
+            // Compute SHA-256 & PE section metadata upfront for non-native-Microsoft drivers
+            // (including WHQL-signed third-party drivers so BYOVD/PUP hashes & RWX sections are checked).
+            const bool isDriverTarget = (target.kind == TargetKind::KernelDriver
+                    || target.kind == TargetKind::MinifilterDriver
+                    || target.kind == TargetKind::ClassFilterHijack);
+            if (isDriverTarget && !ctx.isMicrosoftSigned) {
+                ctx.sha256 = sha256File(target.filePath);
+                if (!ctx.sha256.empty() && m_allowlist.isSha256Allowed(ctx.sha256)) {
+                    return std::nullopt;
+                }
                 ctx.metadata = inspectPeMetadata(target.filePath);
+            } else if (!ctx.signatureTrusted) {
+                ctx.metadata = inspectPeMetadata(target.filePath);
+                // Compute SHA-256 for non-trusted user-mode PEs <= 64 MB so pup_sha256 catches renamed/stripped controllers
+                if (!ctx.rules.pupHashes.empty()) {
+                    std::error_code szEc;
+                    const auto fsz = std::filesystem::file_size(target.filePath, szEc);
+                    if (!szEc && fsz > 0 && fsz <= 64ULL * 1024ULL * 1024ULL) {
+                        ctx.sha256 = sha256File(target.filePath);
+                        if (!ctx.sha256.empty() && m_allowlist.isSha256Allowed(ctx.sha256)) {
+                            return std::nullopt;
+                        }
+                    }
+                }
             }
         }
     }

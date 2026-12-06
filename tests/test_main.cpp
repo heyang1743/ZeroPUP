@@ -1,21 +1,33 @@
 #include "common/ipc_protocol.h"
 #include "common/paths.h"
+#include "common/self_defense.h"
 #include "common/sha256.h"
+#include "core/engines/driver_registry_detector.h"
 #include "core/engines/engine_registry.h"
+#include "core/engines/pup_metadata_detector.h"
+#include "core/engines/pup_signature_detector.h"
 #include "core/inspect/codesign.h"
 #include "core/inspect/lnk_parser.h"
+#include "core/inspect/pe_metadata.h"
 #include "core/remediation/allowlist.h"
 #include "core/remediation/cleaner.h"
 #include "core/remediation/quarantine.h"
 #include "core/rules/rule_store.h"
 #include "core/scanner/scan_manager.h"
+#include "core/scanner/system_enumerator.h"
+#include "core/security/integrity_guard.h"
+#include "core/security/system_hardening.h"
+#include "guard/registry_monitor.h"
 
 #include <windows.h>
+#include <aclapi.h>
 
+#include <atomic>
 #include <cassert>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <thread>
 
 using namespace zeropup;
 
@@ -31,6 +43,17 @@ void expect(bool cond, const std::string &msg)
     } else {
         std::cout << "[PASS] " << msg << "\n";
     }
+}
+
+std::wstring testRulesDir()
+{
+#ifdef ZEROPUP_SOURCE_RULES_DIR
+    std::error_code ec;
+    if (std::filesystem::is_directory(ZEROPUP_SOURCE_RULES_DIR, ec)) {
+        return ZEROPUP_SOURCE_RULES_DIR;
+    }
+#endif
+    return getRulesDir();
 }
 
 void testSha256()
@@ -153,6 +176,866 @@ void testIpcFrameRoundtrip()
     CloseHandle(wPipe);
 }
 
+void testSelfDefenseDacl()
+{
+    std::string err;
+    expect(SelfDefense::setProcessProtected(true, &err),
+            "SelfDefense::setProcessProtected(true) succeeded [" + err + "]");
+    expect(SelfDefense::isProcessDaclProtected(), "Process DACL flag reports active");
+
+    // Without SeDebugPrivilege, opening self with TERMINATE or SUSPEND_RESUME must be denied by kernel
+    HANDLE hTerm = OpenProcess(PROCESS_TERMINATE, FALSE, GetCurrentProcessId());
+    DWORD errTerm = GetLastError();
+    if (hTerm) CloseHandle(hTerm);
+    expect(hTerm == nullptr && errTerm == ERROR_ACCESS_DENIED,
+            "OpenProcess(PROCESS_TERMINATE) denied with ERROR_ACCESS_DENIED when DACL hardened");
+
+    HANDLE hSusp = OpenProcess(PROCESS_SUSPEND_RESUME, FALSE, GetCurrentProcessId());
+    DWORD errSusp = GetLastError();
+    if (hSusp) CloseHandle(hSusp);
+    expect(hSusp == nullptr && errSusp == ERROR_ACCESS_DENIED,
+            "OpenProcess(PROCESS_SUSPEND_RESUME) denied with ERROR_ACCESS_DENIED when DACL hardened");
+
+    // Non-destructive query must still work
+    HANDLE hQuery = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
+    expect(hQuery != nullptr, "OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) remains permitted");
+    if (hQuery) CloseHandle(hQuery);
+
+    // Unlock must cleanly restore access
+    expect(SelfDefense::setProcessProtected(false, &err),
+            "SelfDefense::setProcessProtected(false) unlocked cleanly");
+    HANDLE hTermAfter = OpenProcess(PROCESS_TERMINATE, FALSE, GetCurrentProcessId());
+    expect(hTermAfter != nullptr, "OpenProcess(PROCESS_TERMINATE) succeeds again after unlock");
+    if (hTermAfter) CloseHandle(hTermAfter);
+}
+
+void testIntegrityGuardSelfHealing()
+{
+    std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / L"zeropup_integrity_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+
+    std::wstring rulesFile = (tmpDir / L"pup_rules.json").wstring();
+    std::wstring allowFile = (tmpDir / L"allowlist.json").wstring();
+    const std::string cleanRules = R"({"pup_signers":[{"id":"PUP.Test"}]})";
+    const std::string cleanAllow = R"({"entries":[]})";
+    writeFileUtf8Atomic(rulesFile, cleanRules);
+    writeFileUtf8Atomic(allowFile, cleanAllow);
+
+    IntegrityGuard guard;
+    expect(guard.sealFile("pup_rules.json", rulesFile), "Sealed pup_rules.json baseline");
+    expect(guard.sealFile("allowlist.json", allowFile), "Sealed allowlist.json baseline");
+    expect(guard.verifyAndHeal().empty(), "Clean sealed files report zero tamper events");
+
+    // Simulate PUP tampering: wipe rules + delete allowlist
+    writeFileUtf8Atomic(rulesFile, R"({"pup_signers":[]})");
+    std::filesystem::remove(allowFile, ec);
+
+    auto events = guard.verifyAndHeal();
+    expect(events.size() == 2, "IntegrityGuard detected both modification and deletion");
+    expect(guard.totalHeals() == 2, "IntegrityGuard heal counter incremented to 2");
+
+    std::string restoredRules, restoredAllow;
+    expect(readFileUtf8(rulesFile, restoredRules) && restoredRules == cleanRules,
+            "Tampered pup_rules.json auto-healed to exact sealed baseline");
+    expect(readFileUtf8(allowFile, restoredAllow) && restoredAllow == cleanAllow,
+            "Deleted allowlist.json auto-healed to exact sealed baseline");
+    expect(guard.verifyAndHeal().empty(), "Subsequent verifyAndHeal reports clean state");
+
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
+void testDirectoryAclHardening()
+{
+    std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / L"zeropup_acl_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir / L"nested_sub", ec);
+
+    // Create a pre-existing nested child file BEFORE locking to verify recursive lock + recursive unlock
+    std::wstring nestedFile = (tmpDir / L"nested_sub" / L"sealed_child.json").wstring();
+    writeFileUtf8Atomic(nestedFile, R"({"ok":true})");
+
+    std::string err;
+    expect(SelfDefense::setDirectoryHardened(tmpDir.wstring(), true, true, &err),
+            "SelfDefense::setDirectoryHardened(locked=true) succeeded [" + err + "]");
+
+    // Verify SE_DACL_PROTECTED bit is genuinely set by the kernel
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    DWORD rc = GetNamedSecurityInfoW(tmpDir.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+            nullptr, nullptr, nullptr, nullptr, &sd);
+    bool daclProtected = false;
+    if (rc == ERROR_SUCCESS && sd) {
+        SECURITY_DESCRIPTOR_CONTROL ctrl = 0;
+        DWORD rev = 0;
+        if (GetSecurityDescriptorControl(sd, &ctrl, &rev)) {
+            daclProtected = (ctrl & SE_DACL_PROTECTED) != 0;
+        }
+        LocalFree(sd);
+    }
+    expect(daclProtected, "Hardened directory has SE_DACL_PROTECTED enforced by NTFS");
+
+    // Non-SYSTEM process must be denied write creation inside the locked folder
+    std::wstring probeFile = (tmpDir / L"tamper_probe.txt").wstring();
+    HANDLE hWrite = CreateFileW(probeFile.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD writeErr = GetLastError();
+    if (hWrite != INVALID_HANDLE_VALUE) CloseHandle(hWrite);
+    expect(hWrite == INVALID_HANDLE_VALUE && writeErr == ERROR_ACCESS_DENIED,
+            "Non-SYSTEM write into locked directory denied with ERROR_ACCESS_DENIED");
+
+    // Pre-existing nested child file must also be read-only to non-SYSTEM while locked
+    HANDLE hChildWrite = CreateFileW(nestedFile.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD childErr = GetLastError();
+    if (hChildWrite != INVALID_HANDLE_VALUE) CloseHandle(hChildWrite);
+    expect(hChildWrite == INVALID_HANDLE_VALUE && childErr == ERROR_ACCESS_DENIED,
+            "Pre-existing nested child file denied write with ERROR_ACCESS_DENIED while locked");
+
+    // Unlock must recursively restore write & cleanup access across the whole tree
+    expect(SelfDefense::setDirectoryHardened(tmpDir.wstring(), false, true, &err),
+            "SelfDefense::setDirectoryHardened(locked=false) unlocked cleanly [" + err + "]");
+
+    HANDLE hWriteAfter = CreateFileW(probeFile.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+    expect(hWriteAfter != INVALID_HANDLE_VALUE, "Root write succeeds again after maintenance unlock");
+    if (hWriteAfter != INVALID_HANDLE_VALUE) CloseHandle(hWriteAfter);
+
+    HANDLE hChildAfter = CreateFileW(nestedFile.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+    expect(hChildAfter != INVALID_HANDLE_VALUE, "Nested child file write succeeds again after recursive unlock");
+    if (hChildAfter != INVALID_HANDLE_VALUE) CloseHandle(hChildAfter);
+
+    std::filesystem::remove_all(tmpDir, ec);
+    expect(!std::filesystem::exists(tmpDir, ec), "Unlocked test directory tree removed cleanly");
+}
+
+void testSessionUserEnumeration()
+{
+    auto users = enumerateActiveUserFolders();
+    expect(!users.empty(), "enumerateActiveUserFolders returned at least 1 interactive user profile");
+    if (!users.empty()) {
+        std::wstring sample = !users[0].desktop.empty() ? users[0].desktop : users[0].downloads;
+        std::wstring low = toLowerWide(sample);
+        expect(!sample.empty() && low.find(L"systemprofile") == std::wstring::npos,
+                "Resolved real interactive user profile path (not systemprofile)");
+    }
+
+    // Verify ZEROPUP_DATA_DIR override isolates tests from real C:\ProgramData\ZeroPUP
+    std::filesystem::path sandboxData = std::filesystem::temp_directory_path() / L"zeropup_data_override_test";
+    SetEnvironmentVariableW(L"ZEROPUP_DATA_DIR", sandboxData.c_str());
+    std::wstring resolved = getDataDir();
+    expect(toLowerWide(normalizePath(resolved)) == toLowerWide(normalizePath(sandboxData.wstring())),
+            "ZEROPUP_DATA_DIR environment override respected by getDataDir()");
+    SetEnvironmentVariableW(L"ZEROPUP_DATA_DIR", nullptr);
+    std::error_code ec;
+    std::filesystem::remove_all(sandboxData, ec);
+}
+
+void testKernelDriverPathResolution()
+{
+    wchar_t winBuf[MAX_PATH] = {};
+    GetWindowsDirectoryW(winBuf, MAX_PATH);
+    std::wstring winLow = toLowerWide(winBuf);
+    while (!winLow.empty() && winLow.back() == L'\\') winLow.pop_back();
+
+    expect(toLowerWide(resolveKernelDriverPath(L"\\SystemRoot\\System32\\drivers\\tcpip.sys", L"tcpip", 1))
+                    == winLow + L"\\system32\\drivers\\tcpip.sys",
+            "Resolved \\SystemRoot\\ kernel driver ImagePath");
+    expect(toLowerWide(resolveKernelDriverPath(L"system32\\DRIVERS\\kbdclass.sys", L"kbdclass", 1))
+                    == winLow + L"\\system32\\drivers\\kbdclass.sys",
+            "Resolved relative system32\\drivers\\ kernel driver ImagePath");
+    expect(toLowerWide(resolveKernelDriverPath(L"drivers\\partmgr.sys", L"partmgr", 1))
+                    == winLow + L"\\system32\\drivers\\partmgr.sys",
+            "Resolved relative drivers\\ kernel driver ImagePath");
+    expect(toLowerWide(resolveKernelDriverPath(L"mrxsmb.sys", L"mrxsmb", 2))
+                    == winLow + L"\\system32\\drivers\\mrxsmb.sys",
+            "Resolved bare filename kernel driver ImagePath");
+    expect(toLowerWide(resolveKernelDriverPath(L"", L"volsnap", 1))
+                    == winLow + L"\\system32\\drivers\\volsnap.sys",
+            "Resolved omitted ImagePath to default System32\\drivers\\<service>.sys");
+    expect(toLowerWide(resolveKernelDriverPath(L"\\??\\C:\\Temp\\rogue", L"rogue", 1))
+                    == L"c:\\temp\\rogue.sys",
+            "Resolved \\??\\ NT path and appended missing .sys extension");
+    expect(isUnderWindowsSystemDir(winLow + L"\\system32\\drivers\\tcpip.sys"),
+            "isUnderWindowsSystemDir recognizes System32 driver");
+    expect(!isUnderWindowsSystemDir(L"C:\\Users\\Public\\rogue.sys"),
+            "isUnderWindowsSystemDir rejects non-System32 drop path");
+}
+
+void testMultiSzSurgicalSplice()
+{
+    const std::vector<std::string> protectedOs = { "partmgr", "volsnap", "kbdclass", "mouclass" };
+    const std::vector<std::wstring> original = { L"partmgr", L"EvilPupFilter", L"volsnap" };
+
+    // Must refuse to remove protected OS filter (BSOD protection)
+    std::vector<std::wstring> out;
+    expect(!Cleaner::spliceMultiSzFilter(original, L"partmgr", protectedOs, out),
+            "BSOD guardrail refused to remove protected OS filter 'partmgr'");
+    expect(!Cleaner::spliceMultiSzFilter(original, L"KBDCLASS", protectedOs, out),
+            "BSOD guardrail refused to remove protected OS filter 'kbdclass' (case-insensitive)");
+
+    // Must surgically remove ONLY the rogue filter while keeping native OS filters intact
+    expect(Cleaner::spliceMultiSzFilter(original, L"evilpupfilter", protectedOs, out),
+            "Surgical splice removed rogue filter entry cleanly");
+    expect(out.size() == 2 && out[0] == L"partmgr" && out[1] == L"volsnap",
+            "Surgical splice preserved all native OS filters in order");
+
+    auto buf = Cleaner::buildMultiSzBuffer(out);
+    expect(buf.size() >= 2 && buf[buf.size() - 1] == L'\0' && buf[buf.size() - 2] == L'\0',
+            "REG_MULTI_SZ buffer guaranteed double-null (\\0\\0) terminated");
+}
+
+void testDriverAndRegistryDetector()
+{
+    std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / L"zeropup_v112_det_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+
+    RuleStore rules;
+    std::string err;
+    expect(rules.loadFromDirectory(testRulesDir(), err), "Loaded v1.1.2 rulebases (including driver_baseline & vulnerable_drivers)");
+
+    Allowlist allow;
+    allow.load((tmpDir / L"allowlist.json").wstring());
+    EngineRegistry engines(rules, allow);
+
+    // 1. Golden Baseline: critical OS driver 'tcpip' pointing outside System32 -> MUST hit!
+    std::filesystem::path fakeSys = tmpDir / L"fake_tcpip.sys";
+    {
+        std::ofstream ofs(fakeSys, std::ios::binary);
+        ofs << "NOT_A_REAL_MS_DRIVER";
+    }
+    ScanTarget baselineHijack;
+    baselineHijack.kind = TargetKind::KernelDriver;
+    baselineHijack.displayName = "tcpip";
+    baselineHijack.extraLocation = L"tcpip";
+    baselineHijack.filePath = fakeSys.wstring();
+    auto hBase = engines.inspectTarget(baselineHijack);
+    expect(hBase.has_value() && hBase->ruleId == "HIJACK.Baseline.OsDriverPath",
+            "Golden Baseline caught hijacked critical OS driver 'tcpip' outside System32");
+
+    // 2. Clean real Microsoft tcpip.sys -> MUST NOT false-positive!
+    std::wstring realTcpip = resolveKernelDriverPath(L"\\SystemRoot\\System32\\drivers\\tcpip.sys", L"tcpip", 1);
+    if (std::filesystem::exists(realTcpip, ec)) {
+        ScanTarget cleanTcpip;
+        cleanTcpip.kind = TargetKind::KernelDriver;
+        cleanTcpip.displayName = "tcpip";
+        cleanTcpip.extraLocation = L"tcpip";
+        cleanTcpip.filePath = realTcpip;
+        expect(!engines.inspectTarget(cleanTcpip).has_value(),
+                "Real Microsoft tcpip.sys passes Golden Baseline with zero false positives");
+    }
+
+    // 3. BYOVD SHA-256 exact match
+    std::filesystem::path byovdFake = tmpDir / L"renamed_vuln.sys";
+    {
+        std::ofstream ofs(byovdFake, std::ios::binary);
+        ofs << "ZEROPUP_TEST_BYOVD_DRIVER_VECTOR_V112";
+    }
+    ScanTarget byovdTarget;
+    byovdTarget.kind = TargetKind::KernelDriver;
+    byovdTarget.displayName = "renamed_vuln";
+    byovdTarget.extraLocation = L"renamed_vuln";
+    byovdTarget.filePath = byovdFake.wstring();
+    auto hByovd = engines.inspectTarget(byovdTarget);
+    expect(hByovd.has_value() && hByovd->ruleId == "BYOVD.ZeroPUPTest",
+            "BYOVD SHA-256 detector matched renamed vulnerable driver test vector");
+
+    // 4. Winlogon Shell & Userinit hijack vs clean defaults
+    ScanTarget cleanShell;
+    cleanShell.kind = TargetKind::RegistryHijack;
+    cleanShell.extraLocation = L"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon";
+    cleanShell.extraValueName = L"Shell";
+    cleanShell.commandLine = L"explorer.exe";
+    expect(!engines.inspectTarget(cleanShell).has_value(), "Clean Winlogon\\Shell (explorer.exe) produces zero false positives");
+
+    ScanTarget hijackedShell = cleanShell;
+    hijackedShell.commandLine = L"explorer.exe, C:\\Temp\\pup_loader.exe";
+    auto hShell = engines.inspectTarget(hijackedShell);
+    expect(hShell.has_value() && hShell->ruleId == "HIJACK.Winlogon.Shell",
+            "Detected hijacked Winlogon\\Shell");
+
+    ScanTarget cleanUserinit = cleanShell;
+    cleanUserinit.extraValueName = L"Userinit";
+    cleanUserinit.commandLine = L"C:\\Windows\\system32\\userinit.exe,";
+    expect(!engines.inspectTarget(cleanUserinit).has_value(), "Clean Winlogon\\Userinit produces zero false positives");
+
+    ScanTarget hijackedUserinit = cleanUserinit;
+    hijackedUserinit.commandLine = L"C:\\Windows\\system32\\userinit.exe, C:\\Users\\Public\\evil.exe";
+    auto hUserinit = engines.inspectTarget(hijackedUserinit);
+    expect(hUserinit.has_value() && hUserinit->ruleId == "HIJACK.Winlogon.Userinit",
+            "Detected hijacked Winlogon\\Userinit");
+
+    // 5. svchost ServiceDll hijack pointing to Temp
+    std::filesystem::path rogueDll = tmpDir / L"rogue_svchost.dll";
+    {
+        std::ofstream ofs(rogueDll, std::ios::binary);
+        ofs << "FAKE_UNSIGNED_SERVICEDLL";
+    }
+    ScanTarget svcDll;
+    svcDll.kind = TargetKind::ServiceDllHijack;
+    svcDll.displayName = "FakeSvc (ServiceDll)";
+    svcDll.extraLocation = L"FakeSvc";
+    svcDll.extraValueName = L"ServiceDll";
+    svcDll.filePath = rogueDll.wstring();
+    auto hSvcDll = engines.inspectTarget(svcDll);
+    expect(hSvcDll.has_value() && hSvcDll->ruleId == "HIJACK.ServiceDll.Suspicious",
+            "Detected unsigned svchost ServiceDll dropped in Temp");
+
+    // 6. Per-user COM CLSID override pointing to Temp unsigned DLL
+    ScanTarget comTarget;
+    comTarget.kind = TargetKind::ComHijack;
+    comTarget.displayName = "COM {00000000-0000-0000-0000-000000000001}";
+    comTarget.extraLocation = L"HKU\\S-1-5-21-0\\Software\\Classes\\CLSID\\{00000000-0000-0000-0000-000000000001}\\InprocServer32";
+    comTarget.extraMeta = L"{00000000-0000-0000-0000-000000000001}";
+    comTarget.filePath = rogueDll.wstring();
+    auto hCom = engines.inspectTarget(comTarget);
+    expect(hCom.has_value() && hCom->ruleId == "HIJACK.Com.ClsidOverride",
+            "Detected per-user COM CLSID hijack pointing to unsigned Temp DLL");
+
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
+void testLiveDriverAndMinifilterEnumeration()
+{
+    auto loaded = enumerateLoadedKernelDrivers();
+    expect(!loaded.empty(), "Live EnumDeviceDrivers returned " + std::to_string(loaded.size()) + " loaded kernel drivers");
+    if (!loaded.empty()) {
+        expect(loaded[0].filePath.size() >= 4 && loaded[0].filePath[1] == L':',
+                "Loaded kernel driver path normalized to Win32 path (" + wideToUtf8(loaded[0].filePath) + ")");
+    }
+
+    auto minifilters = enumerateMinifilterDrivers();
+    expect(!minifilters.empty(), "Live FltLib FilterFindFirst returned " + std::to_string(minifilters.size()) + " active Minifilters");
+}
+
+void testRegistryMonitorRealtime()
+{
+    const std::wstring testSub = L"Software\\ZeroPUP_UnitTest_RegMon";
+    RegDeleteTreeW(HKEY_CURRENT_USER, testSub.c_str());
+
+    HKEY hKey = nullptr;
+    expect(RegCreateKeyExW(HKEY_CURRENT_USER, testSub.c_str(), 0, nullptr, 0, KEY_ALL_ACCESS,
+                   nullptr, &hKey, nullptr)
+                    == ERROR_SUCCESS,
+            "Created isolated HKCU sandbox key for RegistryMonitor test");
+    const std::wstring initVal = L"explorer.exe";
+    RegSetValueExW(hKey, L"Shell", 0, REG_SZ, reinterpret_cast<const BYTE *>(initVal.c_str()),
+            static_cast<DWORD>((initVal.size() + 1) * sizeof(wchar_t)));
+
+    std::atomic<bool> caught { false };
+    std::wstring capturedOld, capturedNew;
+    RegistryMonitor mon;
+    mon.startSandboxKeyForTest(HKEY_CURRENT_USER, L"HKCU", testSub, [&](const ScanTarget &t) {
+        if (toLowerWide(t.extraValueName) == L"shell") {
+            capturedOld = t.baselineValue;
+            capturedNew = t.commandLine;
+            caught.store(true);
+        }
+    });
+
+    Sleep(150); // Allow watcher thread to arm initial RegNotifyChangeKeyValue
+    const std::wstring modVal = L"explorer.exe, C:\\Temp\\hijack.exe";
+    RegSetValueExW(hKey, L"Shell", 0, REG_SZ, reinterpret_cast<const BYTE *>(modVal.c_str()),
+            static_cast<DWORD>((modVal.size() + 1) * sizeof(wchar_t)));
+
+    for (int i = 0; i < 30 && !caught.load(); ++i) {
+        Sleep(100);
+    }
+    mon.stop();
+    RegCloseKey(hKey);
+    RegDeleteTreeW(HKEY_CURRENT_USER, testSub.c_str());
+
+    expect(caught.load(), "RegistryMonitor captured sandbox modification after 500ms debounce");
+    expect(capturedOld == initVal && capturedNew == modVal,
+            "RegistryMonitor captured exact pre-hijack baseline & post-hijack value for rollback");
+}
+
+void testBootTimeDeleteGuardrails()
+{
+    // 1. PendingFileRenameOperations deduplication check
+    std::vector<std::wstring> mockOps = {
+        L"\\??\\C:\\Windows\\System32\\drivers\\rogue.sys", L"",
+        L"\\??\\C:\\Temp\\a.tmp", L"\\??\\C:\\Temp\\b.tmp",
+    };
+    expect(Cleaner::isPathAlreadyQueuedForBootDelete(mockOps, L"C:\\Windows\\System32\\drivers\\rogue.sys"),
+            "PendingFileRenameOperations deduplication detects already-queued driver deletion");
+    expect(!Cleaner::isPathAlreadyQueuedForBootDelete(mockOps, L"C:\\Temp\\a.tmp"),
+            "PendingFileRenameOperations rename pair (non-empty dst) is not misclassified as deletion");
+
+    // 2. Microsoft OS binary safety guardrail MUST refuse boot-time deletion of cmd.exe!
+    std::string reason;
+    expect(!Cleaner::canSafelyScheduleBootDelete(L"C:\\Windows\\System32\\cmd.exe", reason),
+            "Boot-time delete guardrail refused Microsoft-signed OS binary [" + reason + "]");
+
+    // 3. Unsigned temporary file on local fixed drive is permitted
+    std::filesystem::path tmpFile = std::filesystem::temp_directory_path() / L"zeropup_bootdel_probe.sys";
+    {
+        std::ofstream ofs(tmpFile, std::ios::binary);
+        ofs << "HARMLESS_PROBE";
+    }
+    expect(Cleaner::canSafelyScheduleBootDelete(tmpFile.wstring(), reason),
+            "Boot-time delete guardrail permits unsigned local temp file");
+    std::error_code ec;
+    std::filesystem::remove(tmpFile, ec);
+}
+
+void testV113NestedWhqlAndDriverRules()
+{
+    RuleStore rules;
+    std::string err;
+    expect(rules.loadFromDirectory(testRulesDir(), err),
+            "Loaded v1.1.3 ruleset for nested WHQL & driver checks");
+
+    // 1. WHQL Third-Party Hardware Publisher MUST NOT count as native Microsoft OS signer,
+    //    yet MUST stay in trusted_signers so legitimate NVIDIA/Intel/Realtek WHQL drivers pass cleanly.
+    expect(!rules.isMicrosoftSigner("Microsoft Windows Hardware Compatibility Publisher"),
+            "WHQL Third-Party Publisher is separated from native Microsoft OS signers");
+    expect(rules.isMicrosoftSigner("Microsoft Windows"),
+            "Native 'Microsoft Windows' remains recognized as OS signer");
+    expect(rules.isTrustedSigner("Microsoft Windows Hardware Compatibility Publisher"),
+            "WHQL Third-Party Publisher remains trusted for normal non-PUP hardware drivers");
+
+    DriverAndRegistryDetector det;
+    const auto snap = rules.snapshot();
+
+    // 2. WHQL-wrapped nested PUP signer defeat (brand new SHA-256, primary signer = WHQL, nested = Shanghai 2345)
+    {
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::KernelDriver;
+        ctx.target.displayName = "renamed_future_drv";
+        ctx.target.extraLocation = L"renamed_future_drv";
+        ctx.target.filePath = L"C:\\Windows\\System32\\drivers\\renamed_future_drv.sys";
+        ctx.signature.isSigned = true;
+        ctx.signature.isValid = true;
+        ctx.signature.isWhqlThirdParty = true;
+        ctx.signature.signerName = "Microsoft Windows Hardware Compatibility Publisher";
+        ctx.signature.allSignerNames = {
+            "Microsoft Windows Hardware Compatibility Publisher",
+            "Shanghai 2345 Mobile Technology Co., Ltd."
+        };
+        ctx.isMicrosoftSigned = false;
+        ctx.signatureTrusted = false;
+        ctx.metadata.hasRwxSection = true;
+        ctx.sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+        auto hit = det.evaluate(ctx);
+        expect(hit.has_value() && hit->ruleId == "PUP.Driver.2345",
+                "DriverAndRegistryDetector pierced WHQL wrapper to catch nested Shanghai 2345 signer");
+        expect(hit.has_value() && hit->evidence.find("[Non-HVCI RWX PE section detected]") != std::string::npos,
+                "Driver hit evidence includes Non-HVCI RWX PE section tag");
+    }
+
+    // 3. Verified 2345 TotalMonitor.sys Win10 x64 WHQL hash exact hit
+    {
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::MinifilterDriver;
+        ctx.target.displayName = "ttmtor";
+        ctx.target.extraLocation = L"ttmtor";
+        ctx.target.filePath = L"C:\\Windows\\System32\\drivers\\ttmtor.sys";
+        ctx.sha256 = "5d7d8f62bcf4276d3960ab45dca579b2d03f4c59ed03589b3891a34f2374f97f";
+        auto hit = det.evaluate(ctx);
+        expect(hit.has_value() && hit->ruleId == "PUP.Driver.2345.TotalMonitor.Win10x64",
+                "Exact SHA-256 caught 2345 TotalMonitor.sys Win10/11 x64 WHQL driver");
+    }
+
+    // 4. Legitimate third-party WHQL driver (NVIDIA + WHQL) -> ZERO false positives
+    {
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::KernelDriver;
+        ctx.target.displayName = "nvlddmkm";
+        ctx.target.extraLocation = L"nvlddmkm";
+        ctx.target.filePath = L"C:\\Windows\\System32\\DriverStore\\FileRepository\\nv.inf\\nvlddmkm.sys";
+        ctx.signature.isSigned = true;
+        ctx.signature.isValid = true;
+        ctx.signature.isWhqlThirdParty = true;
+        ctx.signature.signerName = "Microsoft Windows Hardware Compatibility Publisher";
+        ctx.signature.allSignerNames = {
+            "Microsoft Windows Hardware Compatibility Publisher",
+            "NVIDIA Corporation"
+        };
+        ctx.isMicrosoftSigned = false;
+        ctx.signatureTrusted = true;
+        ctx.sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        expect(!det.evaluate(ctx).has_value(),
+                "Legitimate WHQL third-party driver (NVIDIA) produces zero false positives");
+    }
+}
+
+void testV113PeSectionAndDisguiseHeuristics()
+{
+    // 1. Synthesize minimal valid PE with UPX0 + INIT(RWX) sections on disk and inspect
+    std::filesystem::path synthPe = std::filesystem::temp_directory_path() / L"zeropup_v113_upx_rwx.bin";
+    {
+        std::vector<BYTE> img(1024, 0);
+        auto *dos = reinterpret_cast<IMAGE_DOS_HEADER *>(img.data());
+        dos->e_magic = IMAGE_DOS_SIGNATURE;
+        dos->e_lfanew = 0x80;
+
+        DWORD peSig = IMAGE_NT_SIGNATURE;
+        std::memcpy(img.data() + 0x80, &peSig, sizeof(peSig));
+
+        IMAGE_FILE_HEADER fh {};
+        fh.Machine = IMAGE_FILE_MACHINE_AMD64;
+        fh.NumberOfSections = 2;
+        fh.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
+        std::memcpy(img.data() + 0x84, &fh, sizeof(fh));
+
+        const size_t secOff = 0x84 + sizeof(IMAGE_FILE_HEADER) + sizeof(IMAGE_OPTIONAL_HEADER64);
+        IMAGE_SECTION_HEADER s0 {};
+        std::memcpy(s0.Name, "UPX0", 4);
+        s0.Characteristics = IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE;
+        std::memcpy(img.data() + secOff, &s0, sizeof(s0));
+
+        IMAGE_SECTION_HEADER s1 {};
+        std::memcpy(s1.Name, "INIT", 4);
+        s1.Characteristics = IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE;
+        std::memcpy(img.data() + secOff + sizeof(IMAGE_SECTION_HEADER), &s1, sizeof(s1));
+
+        std::ofstream ofs(synthPe, std::ios::binary);
+        ofs.write(reinterpret_cast<const char *>(img.data()), static_cast<std::streamsize>(img.size()));
+    }
+
+    PeMetadata synthMeta = inspectPeMetadata(synthPe.wstring());
+    std::error_code ec;
+    std::filesystem::remove(synthPe, ec);
+    expect(synthMeta.hasUpxSection, "PE section parser detected UPX0 section in synthetic binary");
+    expect(synthMeta.hasRwxSection, "PE section parser detected RWX INIT section in synthetic binary");
+
+    // 2. Real Windows cmd.exe must NOT trigger UPX, RWX, or blank-disguise flags
+    PeMetadata cmdMeta = inspectPeMetadata(L"C:\\Windows\\System32\\cmd.exe");
+    expect(!cmdMeta.hasUpxSection && !cmdMeta.hasRwxSection && !cmdMeta.hasBlankDisguisedVersionInfo,
+            "Real cmd.exe has no UPX, no RWX, and no blank-disguised VersionInfo");
+
+    // 3. PupMetadataDetector heuristic: UPX + blank-disguised VersionInfo -> High alert; UPX alone -> clean
+    RuleStore rules;
+    std::string err;
+    rules.loadFromDirectory(testRulesDir(), err);
+    PupMetadataDetector metaDet;
+
+    {
+        InspectContext ctx;
+        ctx.rules = rules.snapshot();
+        ctx.target.kind = TargetKind::File;
+        ctx.target.filePath = L"C:\\Tools\\mysterious.dll";
+        ctx.metadata.hasUpxSection = true;
+        ctx.metadata.hasBlankDisguisedVersionInfo = true;
+        auto hit = metaDet.evaluate(ctx);
+        expect(hit.has_value() && hit->ruleId == "PUP.Heuristic.PackedDisguisedModule",
+                "UPX + blank-disguised VersionInfo triggers PUP.Heuristic.PackedDisguisedModule");
+    }
+    {
+        InspectContext ctx;
+        ctx.rules = rules.snapshot();
+        ctx.target.kind = TargetKind::File;
+        ctx.target.filePath = L"C:\\Tools\\legit_upx_tool.exe";
+        ctx.metadata.hasUpxSection = true;
+        ctx.metadata.hasBlankDisguisedVersionInfo = false;
+        expect(!metaDet.evaluate(ctx).has_value(),
+                "Normal UPX binary without whitespace disguise produces zero false positives");
+    }
+}
+
+void testV113PupSha256AndContextOverride()
+{
+    RuleStore rules;
+    std::string err;
+    rules.loadFromDirectory(testRulesDir(), err);
+    const auto snap = rules.snapshot();
+
+    // 1. User-mode pup_sha256 exact hash match (even if renamed & unsigned)
+    PupSignatureDetector sigDet;
+    {
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::File;
+        ctx.target.filePath = L"C:\\Temp\\renamed_helper.dll";
+        ctx.sha256 = "537bac863153ce4f18c0c7da6e98d47af94e42f46397044697e01e6db0296f08"; // HaoZipMgr.dll x86
+        auto hit = sigDet.evaluate(ctx);
+        expect(hit.has_value() && hit->ruleId == "PUP.Hash.2345.HaoZipMgr.x86",
+                "PupSignatureDetector matched renamed HaoZipMgr.dll by exact pup_sha256");
+    }
+    {
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::File;
+        ctx.target.filePath = L"C:\\Temp\\probe.dll";
+        ctx.sha256 = "7b2c9a6f4c1e8b3d5a0f9e2c1d4b6a8f0e3c5a7d9b1f4e6c8a0d2b4f6e8a1c3d"; // PUP.Hash.ZeroPUPTest
+        auto hit = sigDet.evaluate(ctx);
+        expect(hit.has_value() && hit->ruleId == "PUP.Hash.ZeroPUPTest",
+                "PupSignatureDetector matched built-in user-mode PUP.Hash.ZeroPUPTest vector");
+    }
+
+    // 2. Context override: white-signed bundled silent installer inside \HaoZip\Ad\ MUST be caught,
+    //    while the exact same signer in \Program Files\Tencent\ MUST pass cleanly!
+    PupMetadataDetector metaDet;
+    {
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::File;
+        ctx.target.filePath = L"C:\\Program Files (x86)\\2345Soft\\HaoZip\\Ad\\AndrowsInstaller.exe";
+        ctx.signature.isSigned = true;
+        ctx.signature.isValid = true;
+        ctx.signature.signerName = "Tencent Technology(Shenzhen) Company Limited";
+        ctx.signatureTrusted = true; // Normally trusted!
+        auto hit = metaDet.evaluate(ctx);
+        expect(hit.has_value() && hit->ruleId == "PUP.Context.BundledSilentInstaller",
+                "Context override caught white-signed AndrowsInstaller.exe bundled inside HaoZip\\Ad\\");
+    }
+    {
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::Process;
+        ctx.target.filePath = L"C:\\Program Files (x86)\\2345Soft\\Helper\\partner_setup.exe";
+        ctx.target.commandLine = L"\"C:\\Program Files (x86)\\2345Soft\\Helper\\partner_setup.exe\" /silent /install";
+        ctx.signature.isSigned = true;
+        ctx.signature.isValid = true;
+        ctx.signature.signerName = "Tencent Technology(Shenzhen) Company Limited";
+        ctx.signatureTrusted = true;
+        auto hit = metaDet.evaluate(ctx);
+        expect(hit.has_value() && hit->ruleId == "PUP.Context.BundledSilentInstaller",
+                "Context override caught white-signed silent installer launched from 2345Soft directory");
+    }
+    {
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::Process;
+        ctx.target.filePath = L"C:\\Program Files\\Tencent\\QQ\\QQ.exe";
+        ctx.target.commandLine = L"\"C:\\Program Files\\Tencent\\QQ\\QQ.exe\" /silent";
+        ctx.signature.isSigned = true;
+        ctx.signature.isValid = true;
+        ctx.signature.signerName = "Tencent Technology(Shenzhen) Company Limited";
+        ctx.signatureTrusted = true;
+        expect(!metaDet.evaluate(ctx).has_value(),
+                "Legitimate Tencent QQ in normal Program Files produces zero false positives");
+    }
+}
+
+void testOverlappedNamedPipeFullDuplexNoDeadlock()
+{
+    // Regression test for synchronous Named Pipe deadlock:
+    // Server Thread A is parked in readPipeFrameOverlapped(hSrv), while Server Thread B
+    // pushes a broadcast notification via writePipeFrameOverlapped(hSrv) on the SAME handle!
+    std::wstring pipeName = L"\\\\.\\pipe\\ZeroPUPUnitTestOverlapped_" + std::to_wstring(GetCurrentProcessId());
+    HANDLE hSrv = CreateNamedPipeW(pipeName.c_str(),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            1, 8192, 8192, 0, nullptr);
+    expect(hSrv != INVALID_HANDLE_VALUE, "Created OVERLAPPED full-duplex Named Pipe server");
+
+    OVERLAPPED connOv {};
+    connOv.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    ConnectNamedPipe(hSrv, &connOv);
+
+    HANDLE hCli = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+            OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    expect(hCli != INVALID_HANDLE_VALUE, "Connected OVERLAPPED full-duplex Named Pipe client");
+    WaitForSingleObject(connOv.hEvent, 2000);
+    CloseHandle(connOv.hEvent);
+
+    // Park server reader thread in blocking overlapped ReadFile (just like RpcServer::handleClient!)
+    std::atomic<bool> readerExited { false };
+    std::thread srvReader([&]() {
+        std::string tmp;
+        readPipeFrameOverlapped(hSrv, tmp, 5000);
+        readerExited.store(true);
+    });
+
+    Sleep(60); // Ensure server reader is parked inside ReadFile(hSrv)
+
+    // Concurrently push notification from main thread on SAME hSrv handle while client reads it
+    std::string received;
+    std::thread cliReader([&]() {
+        readPipeFrameOverlapped(hCli, received, 3000);
+    });
+
+    const std::string notify = makeRpcNotification("event.testBroadcast", minijson::Value::object()).dump();
+    const bool pushed = writePipeFrameOverlapped(hSrv, notify, 2000);
+    cliReader.join();
+
+    expect(pushed && received == notify,
+            "OVERLAPPED full-duplex pipe delivered server notification without deadlocking parked reader");
+
+    // Cleanly tear down parked reader
+    CancelIoEx(hSrv, nullptr);
+    CloseHandle(hCli);
+    CloseHandle(hSrv);
+    srvReader.join();
+    expect(readerExited.load(), "Parked overlapped server reader exited cleanly on pipe teardown");
+}
+
+void testV114UserChoiceAndAmsiAndHardening()
+{
+    RuleStore rules;
+    std::string err;
+    expect(rules.loadFromDirectory(testRulesDir(), err),
+            "Loaded v1.1.4 ruleset (including hijack_progids)");
+    const auto snap = rules.snapshot();
+    DriverAndRegistryDetector det;
+
+    // 1. UserChoice hijack detection vs clean OS/browser defaults
+    {
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::UserChoiceHijack;
+        ctx.target.displayName = "UserChoice (http)";
+        ctx.target.extraMeta = L"http";
+        ctx.target.commandLine = L"2345ExplorerHTML";
+        auto hit = det.evaluate(ctx);
+        expect(hit.has_value() && hit->ruleId == "HIJACK.UserChoice.ProgId",
+                "UserChoice detector caught hijacked http -> 2345ExplorerHTML");
+    }
+    {
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::UserChoiceHijack;
+        ctx.target.displayName = "UserChoice (https)";
+        ctx.target.extraMeta = L"https";
+        ctx.target.commandLine = L"QingniaoChromeHTML";
+        auto hit = det.evaluate(ctx);
+        expect(hit.has_value() && hit->ruleId == "HIJACK.UserChoice.ProgId",
+                "UserChoice detector caught hijacked https -> QingniaoChromeHTML");
+    }
+    {
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::UserChoiceHijack;
+        ctx.target.displayName = "UserChoice (.zip)";
+        ctx.target.extraMeta = L".zip";
+        ctx.target.commandLine = L"HaoZip.zip";
+        auto hit = det.evaluate(ctx);
+        expect(hit.has_value() && hit->ruleId == "HIJACK.UserChoice.ProgId",
+                "UserChoice detector caught hijacked .zip -> HaoZip.zip prefix");
+    }
+    {
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::UserChoiceHijack;
+        ctx.target.displayName = "UserChoice (http)";
+        ctx.target.extraMeta = L"http";
+        ctx.target.commandLine = L"MSEdgeHTM";
+        expect(!det.evaluate(ctx).has_value(),
+                "Clean UserChoice (MSEdgeHTM) produces zero false positives");
+    }
+    {
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::UserChoiceHijack;
+        ctx.target.displayName = "UserChoice (.zip)";
+        ctx.target.extraMeta = L".zip";
+        ctx.target.commandLine = L"CompressedFolder";
+        expect(!det.evaluate(ctx).has_value(),
+                "Clean UserChoice (CompressedFolder) produces zero false positives");
+    }
+
+    // 2. AMSI registry tamper detection & high-frequency burst window
+    {
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::AmsiTamper;
+        ctx.target.displayName = "WSH AmsiEnable=0";
+        ctx.target.extraLocation = L"HKCU\\Software\\Microsoft\\Windows Script\\Settings";
+        ctx.target.extraValueName = L"AmsiEnable";
+        ctx.target.commandLine = L"0";
+        ctx.target.extraMeta = L"amsi_disabled";
+        auto hit = det.evaluate(ctx);
+        expect(hit.has_value() && hit->ruleId == "HIJACK.Amsi.WshDisabled",
+                "AMSI detector caught WSH AmsiEnable=0 script scanning bypass");
+    }
+    {
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::AmsiTamper;
+        ctx.target.displayName = "AMSI COM Override";
+        ctx.target.extraLocation = L"HKU\\S-1-5-21-test\\Software\\Classes\\CLSID\\{2781761E-28E0-4109-99FE-B9D127C57AFE}\\InprocServer32";
+        ctx.target.commandLine = L"C:\\Users\\Public\\fake_amsi.dll";
+        ctx.target.extraMeta = L"per_user_clsid_override";
+        auto hit = det.evaluate(ctx);
+        expect(hit.has_value() && hit->ruleId == "HIJACK.Amsi.ComOverride",
+                "AMSI detector caught per-user COM override hijacking Defender AMSI Provider");
+    }
+    {
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::AmsiTamper;
+        ctx.target.displayName = "AMSI Provider {11111111-1111-1111-1111-111111111111}";
+        ctx.target.filePath = L"C:\\Users\\Public\\Temp\\rogue_amsi.dll";
+        ctx.target.extraMeta = L"{11111111-1111-1111-1111-111111111111}";
+        ctx.isMicrosoftSigned = false;
+        ctx.signatureTrusted = false;
+        auto hit = det.evaluate(ctx);
+        expect(hit.has_value() && hit->ruleId == "HIJACK.Amsi.UntrustedProvider",
+                "AMSI detector caught untrusted Temp-path AMSI Provider DLL");
+    }
+    {
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::AmsiTamper;
+        ctx.target.displayName = "AMSI Provider {2781761E-28E0-4109-99FE-B9D127C57AFE}";
+        ctx.target.filePath = L"C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\MpOav.dll";
+        ctx.target.extraMeta = L"{2781761E-28E0-4109-99FE-B9D127C57AFE}";
+        ctx.signature.isSigned = true;
+        ctx.signature.isValid = true;
+        ctx.signature.signerName = "Microsoft Windows";
+        ctx.isMicrosoftSigned = true;
+        ctx.signatureTrusted = true;
+        expect(!det.evaluate(ctx).has_value(),
+                "Legitimate Microsoft Defender AMSI Provider produces zero false positives");
+    }
+
+    // Sliding-window burst detector (3+ writes in 10 seconds -> BurstTamper)
+    {
+        std::vector<uint64_t> win;
+        expect(!RegistryMonitor::recordBurstEvent(win, 1000ULL, 10000ULL, 3),
+                "AMSI burst window: 1st write does not trigger burst");
+        expect(!RegistryMonitor::recordBurstEvent(win, 3500ULL, 10000ULL, 3),
+                "AMSI burst window: 2nd write does not trigger burst");
+        expect(RegistryMonitor::recordBurstEvent(win, 8000ULL, 10000ULL, 3),
+                "AMSI burst window: 3rd write within 10s triggers BurstTamper");
+        expect(!RegistryMonitor::recordBurstEvent(win, 25000ULL, 10000ULL, 3),
+                "AMSI burst window: expired timestamps pruned cleanly after window passes");
+
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::AmsiTamper;
+        ctx.target.displayName = "AMSI Providers Burst Tamper";
+        ctx.target.extraLocation = L"HKLM\\SOFTWARE\\Microsoft\\AMSI\\Providers";
+        ctx.target.commandLine = L"3 modifications within 10s";
+        ctx.target.extraMeta = L"amsi_burst_tamper";
+        auto hit = det.evaluate(ctx);
+        expect(hit.has_value() && hit->ruleId == "HIJACK.Amsi.BurstTamper",
+                "AMSI detector raises HIJACK.Amsi.BurstTamper on high-frequency modification burst");
+    }
+
+    // 3. SystemHardeningAudit read-only baseline check & System32\drivers\ drop simulation
+    {
+        const auto hard = querySystemHardeningStatus();
+        expect(!hard.ucpdEnabled || hard.ucpdPresent,
+                "SystemHardeningAudit read-only query succeeded (HVCI="
+                        + std::string(hard.hvciEnabled ? "ON" : "OFF")
+                        + ", SecureBoot=" + std::string(hard.secureBootEnabled ? "ON" : "OFF")
+                        + ", UCPD=" + std::string(hard.ucpdEnabled ? "ON" : "OFF") + ")");
+    }
+    {
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::KernelDriver;
+        ctx.target.displayName = "ttmtor.sys";
+        ctx.target.extraLocation = L"ttmtor";
+        ctx.target.filePath = L"C:\\Windows\\System32\\drivers\\ttmtor.sys";
+        ctx.isMicrosoftSigned = false;
+        auto hit = det.evaluate(ctx);
+        expect(hit.has_value() && hit->ruleId == "PUP.Driver.KnownName",
+                "Simulated System32\\drivers\\ttmtor.sys drop caught immediately before service load");
+    }
+}
+
 } // namespace
 
 int main()
@@ -161,6 +1044,21 @@ int main()
     testCodesignTrustedBypass();
     testRulesAndPupLifecycle();
     testIpcFrameRoundtrip();
+    testOverlappedNamedPipeFullDuplexNoDeadlock();
+    testSelfDefenseDacl();
+    testIntegrityGuardSelfHealing();
+    testDirectoryAclHardening();
+    testSessionUserEnumeration();
+    testKernelDriverPathResolution();
+    testMultiSzSurgicalSplice();
+    testDriverAndRegistryDetector();
+    testLiveDriverAndMinifilterEnumeration();
+    testRegistryMonitorRealtime();
+    testBootTimeDeleteGuardrails();
+    testV113NestedWhqlAndDriverRules();
+    testV113PeSectionAndDisguiseHeuristics();
+    testV113PupSha256AndContextOverride();
+    testV114UserChoiceAndAmsiAndHardening();
 
     if (g_failures == 0) {
         std::cout << "\nALL ZEROPUP TESTS PASSED!\n";

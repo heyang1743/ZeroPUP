@@ -8,6 +8,7 @@ export component GuardPage inherits Rectangle {
     in property <bool> protection-enabled: true;
     in property <bool> fs-monitor-enabled: true;
     in property <bool> proc-monitor-enabled: true;
+    in property <bool> reg-monitor-enabled: true;
     in property <[string]> watched-dirs: [];
     in-out property <string> new-dir-input: "";
     in property <[GuardEventItem]> events: [];
@@ -15,6 +16,7 @@ export component GuardPage inherits Rectangle {
     callback toggle-protection(bool);
     callback toggle-fs-monitor(bool);
     callback toggle-proc-monitor(bool);
+    callback toggle-reg-monitor(bool);
     callback add-watched-dir(string);
     callback remove-watched-dir(int);
     callback refresh-events();
@@ -56,6 +58,11 @@ export component GuardPage inherits Rectangle {
                             spacing: 6px;
                             Text { text: I18n.zh ? "进程监控" : "Proc Guard"; color: Theme.text-secondary; font-size: Theme.text-body; vertical-alignment: center; }
                             ToggleSwitch { checked: root.proc-monitor-enabled; enabled: root.connected; toggled(v) => { root.toggle-proc-monitor(v); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Text { text: I18n.zh ? "注册表/驱动防劫持" : "Reg/Driver Guard"; color: Theme.text-secondary; font-size: Theme.text-body; vertical-alignment: center; }
+                            ToggleSwitch { checked: root.reg-monitor-enabled; enabled: root.connected; toggled(v) => { root.toggle-reg-monitor(v); } }
                         }
                     }
                 }

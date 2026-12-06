@@ -25,12 +25,12 @@ bool RpcClient::connect(const std::wstring &pipeName)
     disconnect();
 
     HANDLE hPipe = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-            OPEN_EXISTING, 0, nullptr);
+            OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
     if (hPipe == INVALID_HANDLE_VALUE) {
         if (GetLastError() == ERROR_PIPE_BUSY) {
             if (WaitNamedPipeW(pipeName.c_str(), 1000)) {
                 hPipe = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                        OPEN_EXISTING, 0, nullptr);
+                        OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
             }
         }
     }
@@ -88,7 +88,7 @@ bool RpcClient::call(const std::string &method, const minijson::Value &params,
     {
         std::lock_guard<std::mutex> wl(m_writeMutex);
         if (m_connected.load() && m_pipe) {
-            wrote = writePipeFrame(static_cast<HANDLE>(m_pipe), payload);
+            wrote = writePipeFrameOverlapped(static_cast<HANDLE>(m_pipe), payload, 3000);
         }
     }
     if (!wrote) {
@@ -118,7 +118,7 @@ void RpcClient::readerLoop()
 {
     std::string raw;
     while (m_connected.load() && m_pipe) {
-        if (!readPipeFrame(static_cast<HANDLE>(m_pipe), raw)) {
+        if (!readPipeFrameOverlapped(static_cast<HANDLE>(m_pipe), raw, INFINITE)) {
             break;
         }
         minijson::Value msg;

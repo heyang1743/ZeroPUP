@@ -4,6 +4,7 @@
 #include "common/hardening.h"
 #include "common/ipc_protocol.h"
 #include "common/paths.h"
+#include "common/self_defense.h"
 
 #include <windows.h>
 #include <shellapi.h>
@@ -63,6 +64,32 @@ std::wstring browseForFolder(HWND owner)
     return out;
 }
 
+bool runGuardBinaryElevatedAndWait(const std::wstring &args, DWORD &outExitCode)
+{
+    outExitCode = 1;
+    std::wstring guardExe = (std::filesystem::path(getExecutableDir()) / L"ZeroPUPGuard.exe").wstring();
+    std::error_code ec;
+    if (!std::filesystem::exists(guardExe, ec)) {
+        return false;
+    }
+    SHELLEXECUTEINFOW sei {};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.lpVerb = L"runas";
+    sei.lpFile = guardExe.c_str();
+    sei.lpParameters = args.c_str();
+    sei.nShow = SW_HIDE;
+    if (!ShellExecuteExW(&sei)) {
+        return false;
+    }
+    if (sei.hProcess) {
+        WaitForSingleObject(sei.hProcess, 15000);
+        GetExitCodeProcess(sei.hProcess, &outExitCode);
+        CloseHandle(sei.hProcess);
+    }
+    return true;
+}
+
 bool launchGuardBinary(const std::wstring &args, bool runElevated)
 {
     std::wstring guardExe = (std::filesystem::path(getExecutableDir()) / L"ZeroPUPGuard.exe").wstring();
@@ -92,10 +119,12 @@ bool launchGuardBinary(const std::wstring &args, bool runElevated)
 
 } // namespace
 
-int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int)
 {
     applyProcessHardening();
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+
+    const bool startMinimized = lpCmdLine && wcsstr(lpCmdLine, L"--minimized") != nullptr;
 
     // Single-instance UI guard
     HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\ZeroPUPUISingleInstanceMutex");
@@ -113,6 +142,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     auto quarantineModel = std::make_shared<slint::VectorModel<QuarantineRowItem>>();
     auto allowlistModel = std::make_shared<slint::VectorModel<AllowlistRowItem>>();
     auto enginesModel = std::make_shared<slint::VectorModel<EngineRowItem>>();
+    auto tamperEventsModel = std::make_shared<slint::VectorModel<TamperEventItem>>();
     auto watchedDirsModel = std::make_shared<slint::VectorModel<slint::SharedString>>();
 
     ui->set_scan_hits(hitsModel);
@@ -120,6 +150,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     ui->set_quarantine_items(quarantineModel);
     ui->set_allowlist_items(allowlistModel);
     ui->set_engines(enginesModel);
+    ui->set_tamper_events(tamperEventsModel);
     ui->set_watched_dirs(watchedDirsModel);
 
     auto toastTimer = std::make_shared<slint::Timer>();
@@ -264,9 +295,29 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
         });
     };
 
+    auto refreshTamperEvents = [rpc, tamperEventsModel]() {
+        minijson::Value res;
+        std::string err;
+        if (!rpc->call("security.listTamperEvents", minijson::Value::object(), res, err)) return;
+        std::vector<TamperEventItem> rows;
+        for (const auto &v : res.get("events").asArray()) {
+            TamperEventItem item;
+            item.id = slint::SharedString(v.get("id").asString());
+            item.timestamp = slint::SharedString(v.get("timestamp").asString());
+            item.kind = slint::SharedString(v.get("kind").asString());
+            item.target = slint::SharedString(v.get("target").asString());
+            item.details = slint::SharedString(v.get("details").asString());
+            rows.push_back(std::move(item));
+        }
+        slint::invoke_from_event_loop([tamperEventsModel, rows = std::move(rows)]() {
+            tamperEventsModel->set_vector(rows);
+        });
+    };
+
     auto refreshStatus = [uiWeak = slint::ComponentWeakHandle<AppWindow>(ui), rpc, tray, watchedDirsModel]() {
         if (!rpc->isConnected()) {
             if (!rpc->connect(kPipeName)) {
+                SelfDefense::setProcessProtected(false);
                 slint::invoke_from_event_loop([uiWeak, tray]() {
                     if (auto opt = uiWeak.lock()) (*opt)->set_connected(false);
                     tray->updateStatus(false, false, 0);
@@ -277,6 +328,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
         minijson::Value res;
         std::string err;
         if (!rpc->call("status.get", minijson::Value::object(), res, err)) {
+            SelfDefense::setProcessProtected(false);
             slint::invoke_from_event_loop([uiWeak, tray]() {
                 if (auto opt = uiWeak.lock()) (*opt)->set_connected(false);
                 tray->updateStatus(false, false, 0);
@@ -296,19 +348,32 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
             tray->updateStatus(true, prot, pending);
 
             if (auto opt = uiWeak.lock()) { auto &w = *opt;
+                const bool selfDef = res.get("self_defense_enabled").asBool(true);
+                SelfDefense::setProcessProtected(selfDef);
                 w->set_connected(true);
-                w->set_app_version(slint::SharedString(res.get("version").asString("1.0.0")));
-                w->set_service_mode(res.get("service_mode").asBool(false));
+                w->set_app_version(slint::SharedString(res.get("version").asString("1.1.4")));
                 w->set_service_installed(res.get("service_installed").asBool(false));
                 w->set_service_running(res.get("service_running").asBool(false));
                 w->set_protection_enabled(prot);
                 w->set_fs_monitor_enabled(res.get("fs_monitor_enabled").asBool(true));
                 w->set_proc_monitor_enabled(res.get("proc_monitor_enabled").asBool(true));
+                w->set_reg_monitor_enabled(res.get("reg_monitor_enabled").asBool(true));
+                w->set_self_defense_enabled(selfDef);
+                w->set_process_dacl_hardened(res.get("process_dacl_hardened").asBool(false));
+                w->set_scm_recovery_active(res.get("scm_recovery_active").asBool(false));
+                w->set_install_dir_protected(res.get("install_dir_protected").asBool(false));
+                w->set_data_dir_protected(res.get("data_dir_protected").asBool(false));
+                w->set_integrity_sealed_count(res.get("integrity_sealed_count").asInt(0));
+                w->set_tamper_heals_count(res.get("tamper_heals_count").asInt(0));
+                w->set_hvci_enabled(res.get("hvci_enabled").asBool(false));
+                w->set_secure_boot_enabled(res.get("secure_boot_enabled").asBool(false));
+                w->set_ucpd_enabled(res.get("ucpd_enabled").asBool(false));
                 w->set_paused_minutes_left(res.get("paused_minutes_left").asInt(0));
                 w->set_pup_rules_count(res.get("pup_rules_count").asInt(0));
                 w->set_trusted_signers_count(res.get("trusted_signers_count").asInt(0));
                 w->set_quarantine_count(res.get("quarantine_count").asInt(0));
                 w->set_allowlist_count(res.get("allowlist_count").asInt(0));
+                w->set_data_dir(slint::SharedString(res.get("data_dir").asString()));
                 w->set_rules_dir(slint::SharedString(res.get("rules_dir").asString()));
                 w->set_rules_updated_at(slint::SharedString(res.get("rules_updated_at").asString()));
             }
@@ -316,9 +381,22 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     };
 
     // Real-time push notifications from ZeroPUPGuard
-    rpc->setNotificationCallback([uiWeak = slint::ComponentWeakHandle<AppWindow>(ui), tray, refreshScanResults, refreshEvents](
+    rpc->setNotificationCallback([uiWeak = slint::ComponentWeakHandle<AppWindow>(ui), tray,
+                                         refreshScanResults, refreshEvents, refreshTamperEvents,
+                                         refreshStatus, showToast](
                                          const std::string &eventName, const minijson::Value &params) {
-        if (eventName == "event.scanProgress") {
+        if (eventName == "event.uiExitForMaintenance") {
+            SelfDefense::setProcessProtected(false);
+            slint::invoke_from_event_loop([]() { slint::quit_event_loop(); });
+        } else if (eventName == "event.tamperAlert") {
+            const std::string details = params.get("details").asString("Anti-tamper defense triggered");
+            tray->showBalloon(L"ZeroPUP Self-Defense Alert", utf8ToWide(details));
+            showToast(details, "warning");
+            std::thread([refreshTamperEvents, refreshStatus]() {
+                refreshTamperEvents();
+                refreshStatus();
+            }).detach();
+        } else if (eventName == "event.scanProgress") {
             const bool running = params.get("running").asBool(false);
             slint::invoke_from_event_loop([uiWeak, params]() {
                 if (auto opt = uiWeak.lock()) { auto &w = *opt;
@@ -381,47 +459,73 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     });
 
     ui->on_page_selected([refreshStatus, refreshScanResults, refreshEvents,
-                                 refreshQuarantineAndAllowlist, refreshEngines](int page) {
+                                 refreshQuarantineAndAllowlist, refreshEngines,
+                                 refreshTamperEvents](int page) {
         std::thread([=]() {
             refreshStatus();
             if (page == 1) refreshScanResults();
             else if (page == 2) refreshEvents();
             else if (page == 3) refreshQuarantineAndAllowlist();
-            else if (page == 4) refreshEngines();
+            else if (page == 4) {
+                refreshEngines();
+                refreshTamperEvents();
+            }
         }).detach();
     });
 
-    // Guard lifecycle buttons
-    ui->on_start_portable_guard([refreshStatus, refreshEngines, refreshEvents, showToast]() {
-        if (!launchGuardBinary(L"--portable", false)) {
-            showToast("ZeroPUPGuard.exe not found next to ZeroPUPUI.exe", "danger");
-            return;
-        }
-        showToast("Starting ZeroPUPGuard portable daemon...", "info");
-        std::thread([refreshStatus, refreshEngines, refreshEvents]() {
-            Sleep(500);
-            refreshStatus();
-            refreshEngines();
-            refreshEvents();
+    // Service start button (UAC): auto-registers & starts ZeroPUPGuardSvc and reports actual result
+    ui->on_start_service([refreshStatus, refreshEngines, refreshEvents, refreshTamperEvents, showToast]() {
+        showToast("Starting ZeroPUPGuardSvc Windows Service (UAC)...", "info");
+        std::thread([refreshStatus, refreshEngines, refreshEvents, refreshTamperEvents, showToast]() {
+            DWORD exitCode = 1;
+            if (!runGuardBinaryElevatedAndWait(L"--start-service", exitCode)) {
+                showToast("Administrator approval cancelled or ZeroPUPGuard.exe not found", "danger");
+                return;
+            }
+            if (exitCode == 0) {
+                Sleep(400);
+                refreshStatus();
+                refreshEngines();
+                refreshEvents();
+                refreshTamperEvents();
+                showToast("ZeroPUPGuardSvc is now running", "success");
+            } else {
+                refreshStatus();
+                showToast("ZeroPUPGuardSvc failed to start (exit " + std::to_string(exitCode)
+                                + "). Check C:\\ProgramData\\ZeroPUP\\guard.log",
+                        "danger");
+            }
         }).detach();
     });
-    ui->on_install_service([refreshStatus, showToast]() {
-        launchGuardBinary(L"--install-service", true);
-        showToast("Requested service installation (UAC)", "info");
-        std::thread([refreshStatus]() { Sleep(1200); refreshStatus(); }).detach();
+
+    // Service stop button (UAC): safely unlocks Self-Defense and stops ZeroPUPGuardSvc without closing UI
+    ui->on_stop_service([refreshStatus, showToast]() {
+        showToast("Unlocking Self-Defense and stopping ZeroPUPGuardSvc (UAC)...", "info");
+        std::thread([refreshStatus, showToast]() {
+            DWORD exitCode = 1;
+            if (!runGuardBinaryElevatedAndWait(L"--stop-service", exitCode)) {
+                showToast("Administrator approval cancelled or ZeroPUPGuard.exe not found", "danger");
+                return;
+            }
+            if (exitCode == 0) {
+                SelfDefense::setProcessProtected(false);
+                Sleep(300);
+                refreshStatus();
+                showToast("ZeroPUPGuardSvc stopped (Self-Defense unlocked)", "warning");
+            } else {
+                refreshStatus();
+                showToast("Failed to stop ZeroPUPGuardSvc (exit " + std::to_string(exitCode) + ")", "danger");
+            }
+        }).detach();
     });
-    ui->on_uninstall_service([refreshStatus, showToast]() {
-        launchGuardBinary(L"--uninstall-service", true);
-        showToast("Requested service removal (UAC)", "info");
-        std::thread([refreshStatus]() { Sleep(1200); refreshStatus(); }).detach();
+
+    ui->on_open_core_isolation([showToast]() {
+        ShellExecuteW(nullptr, L"open", L"windowsdefender://coreisolation/", nullptr, nullptr, SW_SHOWNORMAL);
+        showToast("Opening Windows Security -> Core Isolation (Memory Integrity)", "info");
     });
-    ui->on_start_service([refreshStatus]() {
-        launchGuardBinary(L"--start-service", true);
-        std::thread([refreshStatus]() { Sleep(1000); refreshStatus(); }).detach();
-    });
-    ui->on_stop_service([refreshStatus]() {
-        launchGuardBinary(L"--stop-service", true);
-        std::thread([refreshStatus]() { Sleep(1000); refreshStatus(); }).detach();
+    ui->on_open_default_apps([showToast]() {
+        ShellExecuteW(nullptr, L"open", L"ms-settings:defaultapps", nullptr, nullptr, SW_SHOWNORMAL);
+        showToast("Opening Windows Settings -> Default Apps", "info");
     });
 
     // Scanner actions
@@ -484,7 +588,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
         }
         updateSelectedCount();
     });
-    ui->on_remediate_selected([rpc, hitsModel, refreshScanResults, refreshQuarantineAndAllowlist,
+    ui->on_remediate_selected([uiWeak = slint::ComponentWeakHandle<AppWindow>(ui), rpc, hitsModel,
+                                      refreshScanResults, refreshQuarantineAndAllowlist,
                                       refreshStatus, showToast]() {
         std::vector<std::string> ids;
         for (size_t i = 0; i < hitsModel->row_count(); ++i) {
@@ -500,9 +605,17 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
             p.set("hit_ids", std::move(arr));
             minijson::Value res;
             std::string err;
-            if (rpc->call("remediate.apply", p, res, err, 15000)) {
+            if (rpc->call("remediate.apply", p, res, err, 20000)) {
                 int ok = res.get("succeeded").asInt(0);
-                showToast("Cleaned & quarantined " + std::to_string(ok) + " item(s)", "success");
+                bool rebootReq = res.get("reboot_required").asBool(false);
+                if (rebootReq) {
+                    slint::invoke_from_event_loop([uiWeak]() {
+                        if (auto opt = uiWeak.lock()) (*opt)->set_reboot_pending_alert(true);
+                    });
+                    showToast("Cleaned " + std::to_string(ok) + " item(s) — reboot required for locked driver removal", "warning");
+                } else {
+                    showToast("Cleaned & quarantined " + std::to_string(ok) + " item(s)", "success");
+                }
             } else {
                 showToast("Remediation error: " + err, "danger");
             }
@@ -546,6 +659,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     ui->on_toggle_protection([pushGuardConfig](bool v) { pushGuardConfig("protection_enabled", v); });
     ui->on_toggle_fs_monitor([pushGuardConfig](bool v) { pushGuardConfig("fs_monitor_enabled", v); });
     ui->on_toggle_proc_monitor([pushGuardConfig](bool v) { pushGuardConfig("proc_monitor_enabled", v); });
+    ui->on_toggle_reg_monitor([pushGuardConfig](bool v) { pushGuardConfig("reg_monitor_enabled", v); });
     ui->on_pause_15m([pushGuardConfig, showToast]() {
         pushGuardConfig("pause_minutes", 15);
         showToast("Protection paused for 15 minutes", "warning");
@@ -684,6 +798,35 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
             refreshEngines();
         }).detach();
     });
+    ui->on_toggle_self_defense([rpc, refreshStatus, refreshTamperEvents, showToast](bool en) {
+        std::thread([=]() {
+            minijson::Value p = minijson::Value::object();
+            p.set("enabled", en);
+            minijson::Value res;
+            std::string err;
+            if (rpc->call("security.setSelfDefense", p, res, err)) {
+                SelfDefense::setProcessProtected(en);
+                showToast(en ? "Self-Defense enabled (LocalSystem DACL + ACL + Integrity)"
+                             : "Self-Defense unlocked (safe for maintenance)",
+                        en ? "success" : "warning");
+            } else if (!en && err.find("Administrator") != std::string::npos) {
+                DWORD exitCode = 1;
+                if (runGuardBinaryElevatedAndWait(L"--disable-self-defense", exitCode) && exitCode == 0) {
+                    SelfDefense::setProcessProtected(false);
+                    showToast("Self-Defense unlocked (safe for maintenance)", "warning");
+                } else {
+                    showToast("Administrator approval cancelled or failed", "danger");
+                }
+            } else {
+                showToast("Self-Defense toggle failed: " + err, "danger");
+            }
+            refreshStatus();
+            refreshTamperEvents();
+        }).detach();
+    });
+    ui->on_refresh_tamper_events([refreshTamperEvents]() {
+        std::thread(refreshTamperEvents).detach();
+    });
     ui->on_theme_changed([uiWeak = slint::ComponentWeakHandle<AppWindow>(ui)](bool dark) {
         if (auto opt = uiWeak.lock()) { auto &w = *opt;
             TrayHost::styleTopLevelWindow(dark, w->get_is_maximized());
@@ -692,7 +835,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     ui->on_language_changed([tray](bool zh) { tray->setChinese(zh); });
 
     // Real-time alert decision
-    ui->on_resolve_alert([rpc, refreshEvents, refreshQuarantineAndAllowlist, refreshStatus,
+    ui->on_resolve_alert([uiWeak = slint::ComponentWeakHandle<AppWindow>(ui), rpc, refreshEvents,
+                                 refreshQuarantineAndAllowlist, refreshStatus,
                                  showToast](slint::SharedString id, slint::SharedString action) {
         std::string sid(id), sact(action);
         std::thread([=]() {
@@ -701,7 +845,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
             p.set("action", sact);
             minijson::Value res;
             std::string err;
-            if (rpc->call("guard.resolveAlert", p, res, err, 10000)) {
+            if (rpc->call("guard.resolveAlert", p, res, err, 15000)) {
+                if (res.get("reboot_required").asBool(false)) {
+                    slint::invoke_from_event_loop([uiWeak]() {
+                        if (auto opt = uiWeak.lock()) (*opt)->set_reboot_pending_alert(true);
+                    });
+                }
                 showToast(res.get("summary").asString("Alert resolved"), "success");
             } else {
                 showToast("Alert action failed: " + err, "danger");
@@ -720,8 +869,15 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     TrayHost::Callbacks trayCbs;
     trayCbs.onShowWindow = [uiWeak = slint::ComponentWeakHandle<AppWindow>(ui)]() {
         slint::invoke_from_event_loop([uiWeak]() {
-            if (auto opt = uiWeak.lock()) { auto &w = *opt;
+            if (auto opt = uiWeak.lock()) {
+                auto &w = *opt;
                 w->show();
+                TrayHost::styleTopLevelWindow(w->global<Theme>().get_dark_mode(), w->get_is_maximized());
+                TrayHost::installFramelessSubclass([uiWeak](bool maximized) {
+                    slint::invoke_from_event_loop([uiWeak, maximized]() {
+                        if (auto o = uiWeak.lock()) (*o)->set_is_maximized(maximized);
+                    });
+                });
             }
         });
     };
@@ -749,31 +905,30 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     };
     tray->start(std::move(trayCbs));
 
-    // Show window, then install Win32 frameless subclass & dark titlebar attributes
-    ui->show();
+    // Show window unless launched minimized to tray at Windows logon
+    if (!startMinimized) {
+        ui->show();
+    }
     slint::Timer initTimer;
     initTimer.start(slint::TimerMode::SingleShot, std::chrono::milliseconds(80),
-            [uiWeak = slint::ComponentWeakHandle<AppWindow>(ui)]() {
-                TrayHost::styleTopLevelWindow(true, false);
-                TrayHost::installFramelessSubclass([uiWeak](bool maximized) {
-                    slint::invoke_from_event_loop([uiWeak, maximized]() {
-                        if (auto opt = uiWeak.lock()) (*opt)->set_is_maximized(maximized);
+            [uiWeak = slint::ComponentWeakHandle<AppWindow>(ui), startMinimized]() {
+                if (!startMinimized) {
+                    TrayHost::styleTopLevelWindow(true, false);
+                    TrayHost::installFramelessSubclass([uiWeak](bool maximized) {
+                        slint::invoke_from_event_loop([uiWeak, maximized]() {
+                            if (auto opt = uiWeak.lock()) (*opt)->set_is_maximized(maximized);
+                        });
                     });
-                });
+                }
             });
 
-    // Connect (auto-launch portable ZeroPUPGuard if not running) and poll status every 3s
-    std::thread([rpc, refreshStatus, refreshEngines, refreshEvents]() {
-        if (!rpc->connect(kPipeName)) {
-            launchGuardBinary(L"--portable", false);
-            for (int i = 0; i < 15; ++i) {
-                Sleep(150);
-                if (rpc->connect(kPipeName)) break;
-            }
-        }
+    // Connect to ZeroPUPGuardSvc named pipe and poll status every 3s
+    std::thread([rpc, refreshStatus, refreshEngines, refreshEvents, refreshTamperEvents]() {
+        rpc->connect(kPipeName);
         refreshStatus();
         refreshEngines();
         refreshEvents();
+        refreshTamperEvents();
     }).detach();
 
     slint::Timer pollTimer;
@@ -783,6 +938,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
 
     slint::run_event_loop();
 
+    SelfDefense::setProcessProtected(false);
     tray->stop();
     rpc->disconnect();
     if (hMutex) CloseHandle(hMutex);
