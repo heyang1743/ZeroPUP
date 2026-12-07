@@ -15,6 +15,7 @@ SERVICE_STATUS_HANDLE g_svcStatusHandle = nullptr;
 SERVICE_STATUS g_svcStatus {};
 std::atomic<bool> g_svcStop { false };
 std::function<void(const std::atomic<bool> &)> g_svcRunner;
+std::function<void()> g_svcPreshutdown;
 
 bool enableTakeOwnershipPrivilege()
 {
@@ -87,23 +88,36 @@ void reportSvcState(DWORD currentState, DWORD win32ExitCode = NO_ERROR, DWORD wa
     g_svcStatus.dwWaitHint = waitHint;
     g_svcStatus.dwControlsAccepted = (currentState == SERVICE_START_PENDING)
             ? 0
-            : (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN);
+            : (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_PRESHUTDOWN);
     if (g_svcStatusHandle) {
         SetServiceStatus(g_svcStatusHandle, &g_svcStatus);
     }
 }
 
-void WINAPI svcCtrlHandler(DWORD ctrlCode)
+DWORD WINAPI svcCtrlHandlerEx(DWORD ctrlCode, DWORD, LPVOID, LPVOID)
 {
+    if (ctrlCode == SERVICE_CONTROL_PRESHUTDOWN) {
+        reportSvcState(SERVICE_STOP_PENDING, NO_ERROR, 15000);
+        if (g_svcPreshutdown) {
+            g_svcPreshutdown();
+        }
+        g_svcStop.store(true);
+        return NO_ERROR;
+    }
     if (ctrlCode == SERVICE_CONTROL_STOP || ctrlCode == SERVICE_CONTROL_SHUTDOWN) {
         reportSvcState(SERVICE_STOP_PENDING, NO_ERROR, 5000);
         g_svcStop.store(true);
+        return NO_ERROR;
     }
+    if (ctrlCode == SERVICE_CONTROL_INTERROGATE) {
+        return NO_ERROR;
+    }
+    return ERROR_CALL_NOT_IMPLEMENTED;
 }
 
 void WINAPI svcMain(DWORD, LPWSTR *)
 {
-    g_svcStatusHandle = RegisterServiceCtrlHandlerW(kServiceName, svcCtrlHandler);
+    g_svcStatusHandle = RegisterServiceCtrlHandlerExW(kServiceName, svcCtrlHandlerEx, nullptr);
     if (!g_svcStatusHandle) return;
 
     reportSvcState(SERVICE_START_PENDING, NO_ERROR, 2000);
@@ -133,6 +147,10 @@ void configureScmRecovery(SC_HANDLE svc)
     SERVICE_FAILURE_ACTIONS_FLAG flag {};
     flag.fFailureActionsOnNonCrashFailures = TRUE;
     ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &flag);
+
+    SERVICE_PRESHUTDOWN_INFO psi {};
+    psi.dwPreshutdownTimeout = 15000; // 15s cap for Tier 2 preshutdown queue verification
+    ChangeServiceConfig2W(svc, SERVICE_CONFIG_PRESHUTDOWN_INFO, &psi);
 }
 
 bool takeServiceOwnershipForAdmins(SC_HANDLE scm)
@@ -399,9 +417,12 @@ bool stopWindowsService(std::string &outError)
     return ok;
 }
 
-int runAsWindowsService(std::function<void(const std::atomic<bool> &stopRequested)> onRun)
+int runAsWindowsService(
+        std::function<void(const std::atomic<bool> &stopRequested)> onRun,
+        std::function<void()> onPreshutdown)
 {
     g_svcRunner = std::move(onRun);
+    g_svcPreshutdown = std::move(onPreshutdown);
     wchar_t nameBuf[64];
     wcsncpy_s(nameBuf, kServiceName, _TRUNCATE);
     SERVICE_TABLE_ENTRYW table[] = {

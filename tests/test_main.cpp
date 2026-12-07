@@ -11,6 +11,7 @@
 #include "core/inspect/pe_metadata.h"
 #include "core/remediation/allowlist.h"
 #include "core/remediation/cleaner.h"
+#include "core/remediation/pending_reboot_tracker.h"
 #include "core/remediation/quarantine.h"
 #include "core/rules/rule_store.h"
 #include "core/scanner/scan_manager.h"
@@ -1295,6 +1296,136 @@ void testV115ZeroTrustTamperAuthAndPipeIdentity()
     std::filesystem::remove_all(tmpDir, ec);
 }
 
+void testV116Tier2FilterUnloadAndRebootReconciliation()
+{
+    std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / L"zeropup_v116_tier2_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+
+    // 1. Minifilter hot-unload OS allowlist guardrails
+    std::string reason;
+    expect(!Cleaner::canSafelyUnloadMinifilter(L"WdFilter", L"", reason),
+            "Minifilter unload guardrail refuses native Windows Defender WdFilter");
+    expect(!Cleaner::canSafelyUnloadMinifilter(L"FILEINFO", L"", reason),
+            "Minifilter unload guardrail refuses FileInfo (case-insensitive)");
+    expect(!Cleaner::canSafelyUnloadMinifilter(L"ucpd", L"", reason),
+            "Minifilter unload guardrail refuses Microsoft UCPD");
+    expect(!Cleaner::canSafelyUnloadMinifilter(L"CustomName", L"C:\\Windows\\System32\\cmd.exe", reason),
+            "Minifilter unload guardrail refuses any filter backed by native Microsoft OS binary");
+    expect(Cleaner::canSafelyUnloadMinifilter(L"ttmtor", L"", reason),
+            "Minifilter unload guardrail permits rogue minifilter 'ttmtor'");
+    expect(Cleaner::canSafelyUnloadMinifilter(L"2345Base", L"", reason),
+            "Minifilter unload guardrail permits rogue minifilter '2345Base'");
+
+    // 2. Post-write anti-tamper readback verification (Start=4 + PendingFileRenameOperations)
+    {
+        auto clean = Cleaner::evaluatePostWriteVerification(true, true, SERVICE_DISABLED, true, true);
+        expect(!clean.ring0ResistanceDetected,
+                "Post-write check reports no resistance when Start==4 and boot-delete path persists");
+
+        auto deletedKey = Cleaner::evaluatePostWriteVerification(true, false, 0xFFFFFFFFu, true, true);
+        expect(!deletedKey.ring0ResistanceDetected,
+                "Post-write check accepts already-deleted service key when boot-delete path persists");
+
+        auto revertedStart = Cleaner::evaluatePostWriteVerification(true, true, SERVICE_SYSTEM_START, true, true);
+        expect(revertedStart.ring0ResistanceDetected,
+                "Post-write check detects Ring-0 revert of driver Start=4 back to SERVICE_SYSTEM_START");
+
+        auto strippedQueue = Cleaner::evaluatePostWriteVerification(true, true, SERVICE_DISABLED, true, false);
+        expect(strippedQueue.ring0ResistanceDetected,
+                "Post-write check detects Ring-0 stripping of PendingFileRenameOperations entry");
+    }
+
+    // 3. PendingRebootTracker cross-reboot reconciliation & 20-entry verified history retention
+    const uint64_t boot1 = PendingRebootTracker::queryKernelBootId();
+    const uint64_t boot1Again = PendingRebootTracker::queryKernelBootId();
+    expect(boot1 != 0 && boot1 == boot1Again,
+            "queryKernelBootId returns consistent non-zero kernel BootTime within boot session");
+
+    const std::wstring ledgerPath = (tmpDir / L"pending_reboots.json").wstring();
+    const std::filesystem::path cleanedFile = tmpDir / L"fake_cleaned_ttmtor.sys";
+    const std::filesystem::path stubbornFile = tmpDir / L"fake_stubborn_2345base.sys";
+    {
+        std::ofstream(cleanedFile, std::ios::binary) << "stub1";
+        std::ofstream(stubbornFile, std::ios::binary) << "stub2";
+    }
+
+    {
+        PendingRebootTracker tracker;
+        expect(tracker.load(ledgerPath), "PendingRebootTracker initialized cleanly");
+
+        DetectionHit h1;
+        h1.targetKind = TargetKind::MinifilterDriver;
+        h1.displayName = "ttmtor.sys";
+        h1.ruleId = "PUP.Driver.KnownName";
+        h1.location = L"NonExistentTestSvc1_ZeroPUP";
+        h1.filePath = cleanedFile.wstring();
+
+        DetectionHit h2;
+        h2.targetKind = TargetKind::MinifilterDriver;
+        h2.displayName = "2345Base.sys";
+        h2.ruleId = "PUP.Driver.KnownName";
+        h2.location = L"NonExistentTestSvc2_ZeroPUP";
+        h2.filePath = stubbornFile.wstring();
+
+        expect(tracker.recordPending(h1, false, "Queued for boot delete", boot1),
+                "Recorded pending Tier 2 cleanup entry #1");
+        expect(tracker.recordPending(h2, true, "Ring-0 stripped queue", boot1),
+                "Recorded pending Tier 2 cleanup entry #2 (with Ring-0 flag)");
+        expect(tracker.pendingCount() == 2, "Pending ledger reports 2 pending entries");
+        expect(tracker.ring0ResistanceCount() == 1, "Pending ledger reports 1 Ring-0 resistance entry");
+
+        // Same boot session MUST NOT prematurely reconcile
+        auto sameBootRep = tracker.reconcileAfterReboot(boot1, {});
+        expect(sameBootRep.verifiedCleanedCount == 0 && sameBootRep.survivedRebootCount == 0
+                        && tracker.pendingCount() == 2,
+                "Reconciliation skips entries queued in the same boot session");
+    }
+
+    // Simulate OS reboot: cleanedFile was deleted at boot, stubbornFile survived and stayed loaded
+    std::filesystem::remove(cleanedFile, ec);
+    {
+        PendingRebootTracker reloaded;
+        expect(reloaded.load(ledgerPath) && reloaded.pendingCount() == 2,
+                "Reloaded pending_reboots.json restored 2 pending entries");
+
+        std::unordered_set<std::wstring> loadedDrivers;
+        loadedDrivers.insert(toLowerWide(normalizeNtDevicePath(stubbornFile.wstring())));
+
+        const uint64_t boot2 = boot1 + 1000000ULL;
+        auto rep = reloaded.reconcileAfterReboot(boot2, loadedDrivers);
+        expect(rep.verifiedCleanedCount == 1,
+                "Post-reboot reconciliation verified 1 removed driver as verified_cleaned");
+        expect(rep.survivedRebootCount == 1 && rep.survivedEntries.size() == 1,
+                "Post-reboot reconciliation flagged 1 surviving driver as survived_reboot");
+        expect(reloaded.pendingCount() == 0 && reloaded.ring0ResistanceCount() == 1,
+                "Post-reboot ledger updated pending=0 and retained ring0ResistanceCount=1");
+        expect(!rep.summary.empty(), "Post-reboot reconciliation produced non-empty summary");
+
+        // Verify 20-entry verified_cleaned retention cap while preserving survived_reboot forever
+        for (int i = 0; i < 25; ++i) {
+            DetectionHit hx;
+            hx.targetKind = TargetKind::File;
+            hx.displayName = "gone_" + std::to_string(i) + ".sys";
+            hx.ruleId = "PUP.Test";
+            hx.filePath = (tmpDir / (L"nonexistent_" + std::to_wstring(i) + L".sys")).wstring();
+            reloaded.recordPending(hx, false, "test", boot2);
+        }
+        reloaded.reconcileAfterReboot(boot2 + 1000000ULL, {});
+        size_t verCount = 0;
+        size_t survCount = 0;
+        for (const auto &e : reloaded.list()) {
+            if (e.status == "verified_cleaned") ++verCount;
+            if (e.status == "survived_reboot") ++survCount;
+        }
+        expect(verCount == PendingRebootTracker::kMaxVerifiedHistory && survCount == 1,
+                "Ledger caps verified_cleaned history to 20 while preserving survived_reboot alerts");
+    }
+
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
 } // namespace
 
 int main()
@@ -1319,6 +1450,7 @@ int main()
     testV113PupSha256AndContextOverride();
     testV114UserChoiceAndAmsiAndHardening();
     testV115ZeroTrustTamperAuthAndPipeIdentity();
+    testV116Tier2FilterUnloadAndRebootReconciliation();
 
     if (g_failures == 0) {
         std::cout << "\nALL ZEROPUP TESTS PASSED!\n";

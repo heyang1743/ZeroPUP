@@ -8,6 +8,7 @@
 #include "core/engines/engine_registry.h"
 #include "core/remediation/allowlist.h"
 #include "core/remediation/cleaner.h"
+#include "core/remediation/pending_reboot_tracker.h"
 #include "core/remediation/quarantine.h"
 #include "core/rules/rule_store.h"
 #include "core/scanner/scan_manager.h"
@@ -22,6 +23,7 @@
 #include "guard/service_host.h"
 
 #include <windows.h>
+#include <psapi.h>
 
 #include <atomic>
 #include <cstdio>
@@ -30,12 +32,37 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace zeropup {
 
 namespace {
 
-constexpr const char *kAppVersion = "1.1.5";
+constexpr const char *kAppVersion = "1.1.6";
+
+std::unordered_set<std::wstring> queryLoadedKernelDriverPathsLower()
+{
+    std::unordered_set<std::wstring> out;
+    DWORD needed = 0;
+    if (!EnumDeviceDrivers(nullptr, 0, &needed) || needed == 0) {
+        return out;
+    }
+    std::vector<LPVOID> bases(needed / sizeof(LPVOID) + 16, nullptr);
+    if (!EnumDeviceDrivers(bases.data(), static_cast<DWORD>(bases.size() * sizeof(LPVOID)), &needed)) {
+        return out;
+    }
+    const size_t count = needed / sizeof(LPVOID);
+    wchar_t pathBuf[MAX_PATH * 2] = {};
+    for (size_t i = 0; i < count; ++i) {
+        if (!bases[i]) continue;
+        DWORD len = GetDeviceDriverFileNameW(bases[i], pathBuf, MAX_PATH * 2);
+        if (len > 0) {
+            std::wstring norm = toLowerWide(normalizeNtDevicePath(std::wstring(pathBuf, len)));
+            if (!norm.empty()) out.insert(std::move(norm));
+        }
+    }
+    return out;
+}
 
 uint64_t queryUnbiasedMs()
 {
@@ -161,6 +188,14 @@ public:
             writeFileUtf8Atomic(m_tamperAuthPath, "{\n  \"version\": 1,\n  \"enabled\": false\n}\n");
         }
         m_tamperAuth.load(m_tamperAuthPath);
+
+        // v1.1.6 Cross-reboot Tier 2 cleanup ledger & startup post-reboot reconciliation
+        m_rebootLedgerPath = (std::filesystem::path(m_dataDir) / L"pending_reboots.json").wstring();
+        if (!std::filesystem::exists(m_rebootLedgerPath)) {
+            writeFileUtf8Atomic(m_rebootLedgerPath, "{\n  \"version\": 1,\n  \"entries\": []\n}\n");
+        }
+        m_rebootTracker.load(m_rebootLedgerPath);
+        reconcilePostRebootOnStartup();
 
         TrustedClientBaseline clientBaseline;
         clientBaseline.expectedGuardPath = normalizePath(
@@ -313,7 +348,61 @@ private:
         m_integrity.sealFile("guard_config.json", m_configPath);
         m_integrity.sealFile("allowlist.json", m_allowlistPath);
         m_integrity.sealFile("tamper_auth.json", m_tamperAuthPath);
+        m_integrity.sealFile("pending_reboots.json", m_rebootLedgerPath);
     }
+
+    void reconcilePostRebootOnStartup()
+    {
+        const uint64_t curBootId = PendingRebootTracker::queryKernelBootId();
+        const auto loadedDrivers = queryLoadedKernelDriverPathsLower();
+        auto rep = m_rebootTracker.reconcileAfterReboot(curBootId, loadedDrivers);
+        for (const auto &surv : rep.survivedEntries) {
+            TamperEvent ev;
+            ev.id = "tmp-" + std::to_string(GetTickCount64()) + "-"
+                    + std::to_string(m_tamperSeq.fetch_add(1));
+            ev.timestamp = currentTimestamp();
+            ev.kind = "tier2_survived_reboot";
+            ev.target = surv.filePath.empty() ? surv.displayName : wideToUtf8(surv.filePath);
+            ev.details = "Stubborn driver/file '" + surv.displayName + "' survived reboot ("
+                    + surv.details + ").";
+            recordTamperEvent(std::move(ev));
+        }
+    }
+
+    void recordTier2RemediationOutcome(const DetectionHit &hit, const RemediationResult &r)
+    {
+        if (r.rebootRequired || r.ring0ResistanceDetected) {
+            std::lock_guard<std::mutex> iLock(m_integrityOpMutex);
+            m_rebootTracker.recordPending(hit, r.ring0ResistanceDetected,
+                    r.ring0ResistanceDetected && !r.resistanceReason.empty()
+                            ? r.resistanceReason
+                            : r.summary);
+            m_integrity.refreshSeal("pending_reboots.json");
+        }
+        if (r.ring0ResistanceDetected) {
+            TamperEvent ev;
+            ev.id = "tmp-" + std::to_string(GetTickCount64()) + "-"
+                    + std::to_string(m_tamperSeq.fetch_add(1));
+            ev.timestamp = currentTimestamp();
+            ev.kind = "ring0_queue_tamper";
+            ev.target = hit.filePath.empty() ? hit.displayName : wideToUtf8(hit.filePath);
+            ev.details = "Active Ring-0 driver resisted Tier 2 cleanup on '" + hit.displayName
+                    + "': " + r.resistanceReason;
+            recordTamperEvent(std::move(ev));
+        }
+    }
+
+public:
+    void handlePreshutdownFinalCheck()
+    {
+        std::lock_guard<std::mutex> iLock(m_integrityOpMutex);
+        const int count = m_rebootTracker.reapplyPendingAtPreshutdown();
+        if (count > 0) {
+            m_integrity.refreshSeal("pending_reboots.json");
+        }
+    }
+
+private:
 
     void recordTamperEvent(TamperEvent ev)
     {
@@ -548,7 +637,8 @@ private:
                 || method == "scan.getResults"
                 || method == "quarantine.list"
                 || method == "allowlist.list"
-                || method == "engines.list";
+                || method == "engines.list"
+                || method == "remediation.listRebootLedger";
     }
 
     bool requiresChallengeAuth() const
@@ -630,6 +720,9 @@ private:
                     static_cast<int>(snap.criticalOsServicesLower.size() + snap.byovdDrivers.size()
                             + snap.pupDriverSigners.size()));
             res.set("pending_reboot_cleanups_count", static_cast<int>(Cleaner::countPendingRebootCleanups()));
+            res.set("pending_reboot_ledger_count", static_cast<int>(m_rebootTracker.pendingCount()));
+            res.set("ring0_resistance_count", static_cast<int>(m_rebootTracker.ring0ResistanceCount()));
+            res.set("last_reboot_reconcile_summary", m_rebootTracker.lastReconcileSummary());
             res.set("quarantine_count", static_cast<int>(m_quarantine.list().size()));
             res.set("allowlist_count", static_cast<int>(m_allowlist.list().size()));
             res.set("scan_progress", progressToJson(m_scanner.progress()));
@@ -988,15 +1081,20 @@ private:
 
             std::string summary;
             bool rebootReq = false;
+            bool ring0Resist = false;
             if (action == "rollback") {
                 auto r = m_cleaner.rollbackHijack(ev.hit);
+                recordTier2RemediationOutcome(ev.hit, r);
                 summary = r.summary;
                 rebootReq = r.rebootRequired;
+                ring0Resist = r.ring0ResistanceDetected;
                 ev.actionTaken = r.success ? "rolled_back" : "failed";
             } else if (action == "quarantine") {
                 auto r = m_cleaner.remediate(ev.hit);
+                recordTier2RemediationOutcome(ev.hit, r);
                 summary = r.summary;
                 rebootReq = r.rebootRequired;
+                ring0Resist = r.ring0ResistanceDetected;
                 ev.actionTaken = r.success ? "quarantined" : "failed";
             } else if (action == "allowlist") {
                 if (ev.hit.pid != 0) ProcMonitor::suspendProcess(ev.hit.pid, false);
@@ -1031,6 +1129,7 @@ private:
             res.set("ok", true);
             res.set("action_taken", ev.actionTaken);
             res.set("reboot_required", rebootReq);
+            res.set("ring0_resistance_detected", ring0Resist);
             res.set("summary", summary);
             return res;
         }
@@ -1083,10 +1182,12 @@ private:
             minijson::Value resultsArr = minijson::Value::array();
             int succeeded = 0;
             bool anyRebootRequired = false;
+            bool anyRing0Resistance = false;
             for (const auto &idVal : params.get("hit_ids").asArray()) {
                 const std::string hid = idVal.asString();
                 if (auto hit = m_scanner.findHitById(hid)) {
                     auto r = m_cleaner.remediate(*hit);
+                    recordTier2RemediationOutcome(*hit, r);
                     if (r.success) {
                         ++succeeded;
                         m_scanner.removeHitById(hid);
@@ -1094,10 +1195,16 @@ private:
                     if (r.rebootRequired) {
                         anyRebootRequired = true;
                     }
+                    if (r.ring0ResistanceDetected) {
+                        anyRing0Resistance = true;
+                    }
                     minijson::Value item = minijson::Value::object();
                     item.set("hit_id", r.hitId);
                     item.set("success", r.success);
                     item.set("reboot_required", r.rebootRequired);
+                    item.set("minifilter_unloaded", r.minifilterUnloaded);
+                    item.set("ring0_resistance_detected", r.ring0ResistanceDetected);
+                    item.set("resistance_reason", r.resistanceReason);
                     item.set("summary", r.summary);
                     item.set("quarantine_id", r.quarantineId);
                     resultsArr.push(std::move(item));
@@ -1106,7 +1213,30 @@ private:
             minijson::Value res = minijson::Value::object();
             res.set("succeeded", succeeded);
             res.set("reboot_required", anyRebootRequired);
+            res.set("ring0_resistance_detected", anyRing0Resistance);
             res.set("results", std::move(resultsArr));
+            return res;
+        }
+
+        if (method == "remediation.listRebootLedger") {
+            minijson::Value arr = minijson::Value::array();
+            for (const auto &e : m_rebootTracker.list()) {
+                minijson::Value v = minijson::Value::object();
+                v.set("id", e.id);
+                v.set("display_name", e.displayName);
+                v.set("rule_id", e.ruleId);
+                v.set("service_name", wideToUtf8(e.serviceName));
+                v.set("file_path", wideToUtf8(e.filePath));
+                v.set("queued_at", e.queuedAt);
+                v.set("status", e.status);
+                v.set("ring0_resistance", e.ring0ResistanceDetected);
+                v.set("reconciled_at", e.reconciledAt);
+                v.set("details", e.details);
+                arr.push(std::move(v));
+            }
+            minijson::Value res = minijson::Value::object();
+            res.set("entries", std::move(arr));
+            res.set("last_summary", m_rebootTracker.lastReconcileSummary());
             return res;
         }
 
@@ -1289,6 +1419,7 @@ private:
     std::wstring m_configPath;
     std::wstring m_allowlistPath;
     std::wstring m_tamperAuthPath;
+    std::wstring m_rebootLedgerPath;
 
     RuleStore m_rules;
     Allowlist m_allowlist;
@@ -1296,6 +1427,7 @@ private:
     EngineRegistry m_engines;
     ScanManager m_scanner;
     Cleaner m_cleaner;
+    PendingRebootTracker m_rebootTracker;
     IntegrityGuard m_integrity;
     TamperAuth m_tamperAuth;
     FsMonitor m_fsMonitor;
@@ -1631,10 +1763,27 @@ int wmain(int argc, wchar_t *argv[])
 
     // Default & production mode: run strictly as Windows LocalSystem Service (ZeroPUPGuardSvc)
     (void)serviceMode;
-    return zeropup::runAsWindowsService([](const std::atomic<bool> &stopFlag) {
-        zeropup::GuardDaemon daemon(true);
-        if (daemon.init()) {
-            daemon.run(stopFlag);
-        }
-    });
+    std::mutex daemonPtrMutex;
+    zeropup::GuardDaemon *activeDaemon = nullptr;
+    return zeropup::runAsWindowsService(
+            [&](const std::atomic<bool> &stopFlag) {
+                zeropup::GuardDaemon daemon(true);
+                if (daemon.init()) {
+                    {
+                        std::lock_guard<std::mutex> lock(daemonPtrMutex);
+                        activeDaemon = &daemon;
+                    }
+                    daemon.run(stopFlag);
+                    {
+                        std::lock_guard<std::mutex> lock(daemonPtrMutex);
+                        activeDaemon = nullptr;
+                    }
+                }
+            },
+            [&]() {
+                std::lock_guard<std::mutex> lock(daemonPtrMutex);
+                if (activeDaemon) {
+                    activeDaemon->handlePreshutdownFinalCheck();
+                }
+            });
 }

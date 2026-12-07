@@ -477,7 +477,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int)
         });
     };
 
-    auto refreshStatus = [uiWeak = slint::ComponentWeakHandle<AppWindow>(ui), rpc, tray, watchedDirsModel]() {
+    auto shownReconcileSummary = std::make_shared<std::string>();
+    auto refreshStatus = [uiWeak = slint::ComponentWeakHandle<AppWindow>(ui), rpc, tray, watchedDirsModel,
+                                 shownReconcileSummary]() {
         if (!rpc->isConnected()) {
             if (!rpc->connect(kPipeName)) {
                 SelfDefense::setProcessProtected(false);
@@ -504,7 +506,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int)
             dirs.push_back(slint::SharedString(d.asString()));
         }
 
-        slint::invoke_from_event_loop([uiWeak, tray, res, dirs = std::move(dirs), watchedDirsModel]() {
+        slint::invoke_from_event_loop([uiWeak, tray, res, dirs = std::move(dirs), watchedDirsModel,
+                                              shownReconcileSummary]() {
             watchedDirsModel->set_vector(dirs);
             const bool prot = res.get("protection_enabled").asBool(true);
             const int pending = res.get("pending_alerts_count").asInt(0);
@@ -514,7 +517,17 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int)
                 const bool selfDef = res.get("self_defense_enabled").asBool(true);
                 SelfDefense::setProcessProtected(selfDef);
                 w->set_connected(true);
-                w->set_app_version(slint::SharedString(res.get("version").asString("1.1.5")));
+                w->set_app_version(slint::SharedString(res.get("version").asString("1.1.6")));
+                const int ring0Count = res.get("ring0_resistance_count").asInt(0);
+                const std::string recSummary = res.get("last_reboot_reconcile_summary").asString();
+                if (!recSummary.empty() && *shownReconcileSummary != recSummary) {
+                    *shownReconcileSummary = recSummary;
+                    w->set_reboot_reconcile_banner(slint::SharedString(recSummary));
+                    if (ring0Count > 0) {
+                        w->set_ring0_resistance_alert(true);
+                    }
+                    tray->showBalloon(L"ZeroPUP Reboot Cleanup Report", utf8ToWide(recSummary));
+                }
                 w->set_service_installed(res.get("service_installed").asBool(false));
                 w->set_service_running(res.get("service_running").asBool(false));
                 w->set_protection_enabled(prot);
@@ -1005,7 +1018,13 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int)
             if (rpc->call("remediate.apply", p, res, err, 20000)) {
                 int ok = res.get("succeeded").asInt(0);
                 bool rebootReq = res.get("reboot_required").asBool(false);
-                if (rebootReq) {
+                bool ring0Resist = res.get("ring0_resistance_detected").asBool(false);
+                if (ring0Resist) {
+                    slint::invoke_from_event_loop([uiWeak]() {
+                        if (auto opt = uiWeak.lock()) (*opt)->set_ring0_resistance_alert(true);
+                    });
+                    showToast("Ring-0 driver resisted Tier 2 cleanup — Safe Mode Rescue (Tier 3) recommended", "danger");
+                } else if (rebootReq) {
                     slint::invoke_from_event_loop([uiWeak]() {
                         if (auto opt = uiWeak.lock()) (*opt)->set_reboot_pending_alert(true);
                     });
@@ -1317,12 +1336,17 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int)
                 minijson::Value res;
                 std::string err;
                 if (rpc->call("guard.resolveAlert", p, res, err, 15000)) {
-                    if (res.get("reboot_required").asBool(false)) {
+                    if (res.get("ring0_resistance_detected").asBool(false)) {
+                        slint::invoke_from_event_loop([uiWeak]() {
+                            if (auto opt = uiWeak.lock()) (*opt)->set_ring0_resistance_alert(true);
+                        });
+                    } else if (res.get("reboot_required").asBool(false)) {
                         slint::invoke_from_event_loop([uiWeak]() {
                             if (auto opt = uiWeak.lock()) (*opt)->set_reboot_pending_alert(true);
                         });
                     }
-                    showToast(res.get("summary").asString("Alert resolved"), "success");
+                    showToast(res.get("summary").asString("Alert resolved"),
+                            res.get("ring0_resistance_detected").asBool(false) ? "danger" : "success");
                 } else {
                     showToast("Alert action failed: " + err, "danger");
                 }

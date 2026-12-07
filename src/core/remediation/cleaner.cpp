@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <aclapi.h>
 #include <comdef.h>
+#include <fltuser.h>
 #include <psapi.h>
 #include <sddl.h>
 #include <taskschd.h>
@@ -32,6 +33,55 @@ const std::vector<std::string> &immutableProtectedFiltersLower()
         "vmkbd", "vmmouse", "i8042prt"
     };
     return kProtected;
+}
+
+// Hard-coded immutable OS Minifilter allowlist (NEVER call FilterUnload on these!)
+const std::vector<std::string> &immutableProtectedMinifiltersLower()
+{
+    static const std::vector<std::string> kProtected = {
+        "wdfilter", "fileinfo", "wof", "bindflt", "wcifs", "cldflt", "storqosflt",
+        "luafv", "npsvctrig", "filecrypt", "ucpd", "fltmgr", "bam", "dam",
+        "bfs", "cimfs", "mssecflt", "projfs", "dedup", "unionfs", "wcifs"
+    };
+    return kProtected;
+}
+
+bool isGenuineNativeMicrosoftOsSigner(const SignatureInfo &sig)
+{
+    if (!sig.isValid || sig.isWhqlThirdParty) {
+        return false;
+    }
+    const std::string signerLow = toLowerAscii(sig.signerName);
+    if (signerLow.find("hardware compatibility publisher") != std::string::npos
+            || signerLow.find("third party") != std::string::npos) {
+        return false;
+    }
+    return signerLow.find("microsoft windows") != std::string::npos
+            || signerLow.find("microsoft corporation") != std::string::npos;
+}
+
+bool readServiceStartDword(const std::wstring &serviceName, bool &outKeyPresent, uint32_t &outStart)
+{
+    outKeyPresent = false;
+    outStart = 0xFFFFFFFFu;
+    if (serviceName.empty()) return false;
+    std::wstring sub = L"SYSTEM\\CurrentControlSet\\Services\\" + serviceName;
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub.c_str(), 0, KEY_READ, &hKey) != ERROR_SUCCESS) {
+        return true; // Key absent (deleted)
+    }
+    outKeyPresent = true;
+    DWORD type = 0;
+    DWORD val = 0;
+    DWORD cb = sizeof(val);
+    bool ok = (RegQueryValueExW(hKey, L"Start", nullptr, &type, reinterpret_cast<LPBYTE>(&val), &cb)
+                       == ERROR_SUCCESS
+            && type == REG_DWORD);
+    RegCloseKey(hKey);
+    if (ok) {
+        outStart = static_cast<uint32_t>(val);
+    }
+    return ok;
 }
 
 static constexpr const wchar_t *kWatchedClassGuids[] = {
@@ -463,22 +513,19 @@ int scrubFilterFromAllWatchedClasses(
     return removed;
 }
 
-std::vector<std::wstring> readPendingFileRenameOps()
+void appendPendingOpsFromValue(HKEY root, const wchar_t *subKey, const wchar_t *valName,
+        std::vector<std::wstring> &ops)
 {
-    std::vector<std::wstring> ops;
     HKEY hKey = nullptr;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager",
-                0, KEY_READ, &hKey)
-            != ERROR_SUCCESS) {
-        return ops;
+    if (RegOpenKeyExW(root, subKey, 0, KEY_READ, &hKey) != ERROR_SUCCESS) {
+        return;
     }
     DWORD type = 0;
     DWORD cb = 0;
-    if (RegQueryValueExW(hKey, L"PendingFileRenameOperations", nullptr, &type, nullptr, &cb)
-                    == ERROR_SUCCESS
+    if (RegQueryValueExW(hKey, valName, nullptr, &type, nullptr, &cb) == ERROR_SUCCESS
             && type == REG_MULTI_SZ && cb >= sizeof(wchar_t)) {
         std::vector<wchar_t> buf(cb / sizeof(wchar_t) + 2, L'\0');
-        if (RegQueryValueExW(hKey, L"PendingFileRenameOperations", nullptr, &type,
+        if (RegQueryValueExW(hKey, valName, nullptr, &type,
                     reinterpret_cast<LPBYTE>(buf.data()), &cb)
                 == ERROR_SUCCESS) {
             // Preserve empty strings (dst == "" denotes deletion in PendingFileRenameOperations pairs!)
@@ -495,24 +542,29 @@ std::vector<std::wstring> readPendingFileRenameOps()
         }
     }
     RegCloseKey(hKey);
+}
+
+std::vector<std::wstring> readPendingFileRenameOps()
+{
+    std::vector<std::wstring> ops;
+    // Standard ControlSet Session Manager queues (both primary and secondary)
+    appendPendingOpsFromValue(HKEY_LOCAL_MACHINE,
+            L"SYSTEM\\CurrentControlSet\\Control\\Session Manager",
+            L"PendingFileRenameOperations", ops);
+    appendPendingOpsFromValue(HKEY_LOCAL_MACHINE,
+            L"SYSTEM\\CurrentControlSet\\Control\\Session Manager",
+            L"PendingFileRenameOperations2", ops);
+    // Win10/11 State Separation read compatibility (if OSDATA hive is mounted)
+    appendPendingOpsFromValue(HKEY_LOCAL_MACHINE,
+            L"OSDATA\\Session Manager",
+            L"PendingFileRenameOperations", ops);
     return ops;
 }
 
 bool scheduleBootTimeDelete(const std::wstring &win32Path, std::string &outError)
 {
-    if (!Cleaner::canSafelyScheduleBootDelete(win32Path, outError)) {
-        return false;
-    }
-    auto pending = readPendingFileRenameOps();
-    if (Cleaner::isPathAlreadyQueuedForBootDelete(pending, win32Path)) {
-        return true; // Already queued — avoid duplicate registry bloat
-    }
-    if (!MoveFileExW(win32Path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT)) {
-        outError = "MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT) failed (error "
-                + std::to_string(GetLastError()) + ")";
-        return false;
-    }
-    return true;
+    bool dummyTampered = false;
+    return Cleaner::scheduleBootDeleteAndVerify(win32Path, dummyTampered, outError);
 }
 
 bool deleteScheduledTask(const std::wstring &taskFullPath)
@@ -633,13 +685,149 @@ bool Cleaner::canSafelyScheduleBootDelete(const std::wstring &win32Path, std::st
         return false;
     }
 
-    // Hard safety guardrail: NEVER schedule boot deletion of a validly Microsoft-signed OS binary!
+    // Hard safety guardrail: NEVER schedule boot deletion of a genuine native Microsoft OS binary!
+    // v1.1.6: Uses isGenuineNativeMicrosoftOsSigner() so third-party WHQL-wrapped PUP drivers
+    // (e.g. Microsoft Windows Hardware Compatibility Publisher on ttmtor.sys) are NOT mistakenly
+    // shielded as native OS binaries.
     auto sig = inspectCodeSignature(norm);
-    std::string signerLow = toLowerAscii(sig.signerName);
-    if (sig.isValid
-            && (signerLow.find("microsoft windows") != std::string::npos
-                    || signerLow.find("microsoft corporation") != std::string::npos)) {
-        outReason = "Refused boot-time delete: target is a validly signed Microsoft OS binary";
+    if (isGenuineNativeMicrosoftOsSigner(sig)) {
+        outReason = "Refused boot-time delete: target is a validly signed native Microsoft OS binary";
+        return false;
+    }
+    return true;
+}
+
+bool Cleaner::canSafelyUnloadMinifilter(
+        const std::wstring &filterName, const std::wstring &binaryPath, std::string &outReason)
+{
+    const std::string low = toLowerAscii(wideToUtf8(filterName));
+    if (low.empty()) {
+        outReason = "Empty minifilter name";
+        return false;
+    }
+    for (const auto &prot : immutableProtectedMinifiltersLower()) {
+        if (low == prot) {
+            outReason = "Refused FilterUnload: '" + low + "' is a protected native Windows minifilter";
+            return false;
+        }
+    }
+    if (!binaryPath.empty()) {
+        std::error_code ec;
+        std::wstring norm = normalizeNtDevicePath(binaryPath);
+        if (std::filesystem::is_regular_file(norm, ec)) {
+            auto sig = inspectCodeSignature(norm);
+            if (isGenuineNativeMicrosoftOsSigner(sig)) {
+                outReason = "Refused FilterUnload: backing binary is validly signed by native Microsoft OS";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool Cleaner::tryUnloadMinifilter(
+        const std::wstring &filterName, const std::wstring &binaryPath, std::string &outDetail)
+{
+    std::string guardErr;
+    if (!canSafelyUnloadMinifilter(filterName, binaryPath, guardErr)) {
+        outDetail = guardErr;
+        return false;
+    }
+    enablePrivilege(SE_LOAD_DRIVER_NAME);
+    const HRESULT hr = FilterUnload(filterName.c_str());
+    if (SUCCEEDED(hr)) {
+        outDetail = "FilterUnload('" + wideToUtf8(filterName) + "') succeeded";
+        logInfo("Cleaner", outDetail);
+        return true;
+    }
+    char hexBuf[32] = {};
+    snprintf(hexBuf, sizeof(hexBuf), "0x%08lX", static_cast<unsigned long>(hr));
+    outDetail = "FilterUnload('" + wideToUtf8(filterName) + "') declined (" + std::string(hexBuf) + ")";
+    return false;
+}
+
+PostWriteCheckResult Cleaner::evaluatePostWriteVerification(
+        bool serviceExpectedDisabled,
+        bool serviceKeyPresent,
+        uint32_t readbackStartValue,
+        bool bootDeleteScheduled,
+        bool pathPresentInReadbackQueue)
+{
+    PostWriteCheckResult out;
+    if (serviceExpectedDisabled && serviceKeyPresent && readbackStartValue != SERVICE_DISABLED) {
+        out.ring0ResistanceDetected = true;
+        out.reason = "Driver startup value (Start=4) was reverted or blocked by active Ring-0 filter (readback Start="
+                + std::to_string(readbackStartValue) + ")";
+        return out;
+    }
+    if (bootDeleteScheduled && !pathPresentInReadbackQueue) {
+        out.ring0ResistanceDetected = true;
+        out.reason = "PendingFileRenameOperations boot-delete entry was stripped immediately after write (active Ring-0 tamper)";
+        return out;
+    }
+    return out;
+}
+
+std::vector<std::wstring> Cleaner::readAllPendingFileRenameOps()
+{
+    return readPendingFileRenameOps();
+}
+
+bool Cleaner::ensureServiceDisabledAndVerify(
+        const std::wstring &serviceName, bool &outRing0Tampered, std::string &outReason)
+{
+    outRing0Tampered = false;
+    outReason.clear();
+    if (serviceName.empty()) return true;
+
+    auto sr = takeServiceOwnershipAndDisableDelete(serviceName);
+    if (!sr.existed) {
+        return true;
+    }
+
+    // Wait briefly then read back Start value to detect instant CmRegisterCallback revert
+    Sleep(80);
+    bool keyPresent = false;
+    uint32_t readbackStart = 0xFFFFFFFFu;
+    readServiceStartDword(serviceName, keyPresent, readbackStart);
+    auto check = evaluatePostWriteVerification(true, keyPresent, readbackStart, false, true);
+    if (check.ring0ResistanceDetected) {
+        outRing0Tampered = true;
+        outReason = check.reason;
+        logWarn("Cleaner", "Post-write Start=4 verification detected Ring-0 resistance on '"
+                        + wideToUtf8(serviceName) + "': " + check.reason);
+        return false;
+    }
+    return sr.disabledOk || !keyPresent;
+}
+
+bool Cleaner::scheduleBootDeleteAndVerify(
+        const std::wstring &win32Path, bool &outRing0Tampered, std::string &outError)
+{
+    outRing0Tampered = false;
+    outError.clear();
+    if (!Cleaner::canSafelyScheduleBootDelete(win32Path, outError)) {
+        return false;
+    }
+    auto pendingBefore = readPendingFileRenameOps();
+    if (!Cleaner::isPathAlreadyQueuedForBootDelete(pendingBefore, win32Path)) {
+        if (!MoveFileExW(win32Path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT)) {
+            outError = "MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT) failed (error "
+                    + std::to_string(GetLastError()) + ")";
+            return false;
+        }
+    }
+
+    // Wait briefly then read back PendingFileRenameOperations to detect Ring-0 queue stripping!
+    Sleep(80);
+    auto pendingAfter = readPendingFileRenameOps();
+    const bool presentAfter = Cleaner::isPathAlreadyQueuedForBootDelete(pendingAfter, win32Path);
+    auto check = evaluatePostWriteVerification(false, false, SERVICE_DISABLED, true, presentAfter);
+    if (check.ring0ResistanceDetected) {
+        outRing0Tampered = true;
+        outError = check.reason;
+        logWarn("Cleaner", "Post-write PendingFileRenameOperations verification detected Ring-0 stripping for '"
+                        + wideToUtf8(win32Path) + "'");
         return false;
     }
     return true;
@@ -793,14 +981,27 @@ RemediationResult Cleaner::remediate(const DetectionHit &hit)
         if (scrubbed > 0) {
             notes += "Removed driver from " + std::to_string(scrubbed) + " device class filter(s). ";
         }
-        // (b) Stop, set Start=SERVICE_DISABLED (4), and DeleteService (with ownership takeover)
-        auto sr = takeServiceOwnershipAndDisableDelete(hit.location);
-        driverServiceDisabledOrAbsent = (!sr.existed) || sr.disabledOk;
-        persistenceRemoved = sr.disabledOk || sr.deletedOk || (scrubbed > 0);
-        if (sr.existed) {
-            notes += sr.disabledOk
-                    ? "Disabled driver startup (Start=4) & marked service for deletion. "
-                    : "Failed to disable driver service (may be Ring-0 protected; use Safe Mode Rescue). ";
+        // (b) v1.1.6: Attempt lawful fltlib!FilterUnload hot-unload first (releases file lock without reboot if supported)
+        std::string unloadDetail;
+        if (tryUnloadMinifilter(hit.location, hit.filePath, unloadDetail)) {
+            res.minifilterUnloaded = true;
+            notes += unloadDetail + ". ";
+            Sleep(150);
+        }
+        // (c) Stop, set Start=SERVICE_DISABLED (4), DeleteService, and readback-verify Start==4
+        bool svcRing0 = false;
+        std::string svcRing0Reason;
+        driverServiceDisabledOrAbsent = ensureServiceDisabledAndVerify(
+                hit.location, svcRing0, svcRing0Reason);
+        persistenceRemoved = driverServiceDisabledOrAbsent || res.minifilterUnloaded || (scrubbed > 0);
+        if (svcRing0) {
+            res.ring0ResistanceDetected = true;
+            res.resistanceReason = svcRing0Reason;
+            notes += "[Ring-0 Resistance] " + svcRing0Reason + " (Tier 3 Safe Mode recommended). ";
+        } else if (driverServiceDisabledOrAbsent) {
+            notes += "Verified driver startup disabled (Start=4) & marked for removal. ";
+        } else {
+            notes += "Failed to disable driver service (may be Ring-0 protected; use Safe Mode Rescue). ";
         }
     } else if (hit.targetKind == TargetKind::ClassFilterHijack) {
         persistenceRemoved = removeFilterFromClassKey(
@@ -939,14 +1140,23 @@ RemediationResult Cleaner::remediate(const DetectionHit &hit)
             const bool allowedToQueue = !isDriver || driverServiceDisabledOrAbsent;
 
             std::string bootErr;
-            if (allowedToQueue && scheduleBootTimeDelete(hit.filePath, bootErr)) {
+            bool bootRing0Tampered = false;
+            if (allowedToQueue && scheduleBootDeleteAndVerify(hit.filePath, bootRing0Tampered, bootErr)) {
                 std::string snapErr;
                 if (auto snap = m_vault.quarantineFileCopySnapshot(hit, snapErr)) {
                     res.quarantineId = snap->id;
                 }
                 res.rebootRequired = true;
                 res.success = true;
-                notes += "File locked in memory — disabled startup & scheduled boot-time deletion (reboot required).";
+                notes += "File locked in memory — verified Start=4 & PendingFileRenameOperations queued (reboot required).";
+            } else if (bootRing0Tampered) {
+                res.ring0ResistanceDetected = true;
+                if (res.resistanceReason.empty()) {
+                    res.resistanceReason = bootErr;
+                }
+                res.rebootRequired = true;
+                res.success = false;
+                notes += "[Ring-0 Resistance] " + bootErr + " — escalate to Safe Mode Rescue (Tier 3).";
             } else {
                 res.success = persistenceRemoved;
                 notes += "Quarantine warning: " + qErr;

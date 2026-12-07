@@ -22,6 +22,9 @@ bool setServiceSelfDefenseLock(bool locked, std::string *outError = nullptr,
         bool allowEmergencyTakeOwnership = false);
 
 // Enter SCM service dispatcher; calls onRun(stopFlag) while running.
-int runAsWindowsService(std::function<void(const std::atomic<bool> &stopRequested)> onRun);
+// Optional onPreshutdown runs during SERVICE_CONTROL_PRESHUTDOWN before registry flush & reboot.
+int runAsWindowsService(
+        std::function<void(const std::atomic<bool> &stopRequested)> onRun,
+        std::function<void()> onPreshutdown = nullptr);
 
 } // namespace zeropup

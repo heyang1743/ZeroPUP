@@ -58,11 +58,13 @@ export component AppWindow inherits Window {
     in-out property <bool> is-maximized: false;
     in-out property <int> active-page: 0;
     in-out property <bool> sidebar-collapsed: false;
-    in property <string> app-version: "1.1.5";
+    in property <string> app-version: "1.1.6";
     in property <bool> connected: false;
     in property <bool> service-installed: false;
     in property <bool> service-running: false;
     in-out property <bool> reboot-pending-alert: false;
+    in-out property <bool> ring0-resistance-alert: false;
+    in-out property <string> reboot-reconcile-banner: "";
     in-out property <string> toast-message: "";
     in property <string> toast-kind: "info";
 
@@ -482,6 +484,62 @@ export component AppWindow inherits Window {
                                 text: I18n.btn-start-service;
                                 clicked => { root.start-service(); }
                             }
+                        }
+                    }
+                }
+
+                // v1.1.6 Ring-0 active resistance high-priority banner (queue stripped / survived reboot)
+                if root.ring0-resistance-alert : Rectangle {
+                    height: 44px;
+                    background: Theme.danger;
+                    HorizontalLayout {
+                        padding-left: 18px;
+                        padding-right: 18px;
+                        spacing: 12px;
+                        alignment: space-between;
+                        Text {
+                            text: I18n.zh
+                                ? "检测到活跃 Ring-0 内核驱动拦截/抹除了重启清理队列（或在重启后仍存活），常规模式无法清除，建议进入 Windows 安全模式清除（Tier 3）。"
+                                : "Active Ring-0 kernel driver resisted or stripped boot-time cleanup (or survived reboot). Please escalate to Windows Safe Mode (Tier 3).";
+                            color: #ffffff;
+                            font-size: 12px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                        SoftButton {
+                            compact: true;
+                            ghost: true;
+                            text: I18n.zh ? "知道了" : "Dismiss";
+                            clicked => { root.ring0-resistance-alert = false; }
+                        }
+                    }
+                }
+
+                // v1.1.6 Post-reboot reconciliation summary banner
+                if root.reboot-reconcile-banner != "" : Rectangle {
+                    height: 38px;
+                    background: Theme.accent-soft;
+                    HorizontalLayout {
+                        padding-left: 18px;
+                        padding-right: 18px;
+                        spacing: 12px;
+                        alignment: space-between;
+                        Text {
+                            text: root.reboot-reconcile-banner;
+                            color: Theme.text-primary;
+                            font-size: 12px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                        SoftButton {
+                            compact: true;
+                            ghost: true;
+                            text: I18n.zh ? "关闭" : "Dismiss";
+                            clicked => { root.reboot-reconcile-banner = ""; }
                         }
                     }
                 }
