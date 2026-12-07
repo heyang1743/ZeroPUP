@@ -7,7 +7,7 @@ export component SettingsPage inherits Rectangle {
     in property <bool> connected: false;
     in property <bool> service-installed: false;
     in property <bool> service-running: false;
-    in property <string> app-version: "1.1.6";
+    in property <string> app-version: "1.1.6.1";
     in property <string> data-dir: "";
     in property <string> rules-dir: "";
     in property <string> rules-updated-at: "";
@@ -25,10 +25,12 @@ export component SettingsPage inherits Rectangle {
     in property <int> tamper-heals-count: 0;
     in property <[TamperEventItem]> tamper-events: [];
 
-    // v1.1.4 Windows native hardware/kernel hardening baseline
+    // v1.1.4 / v1.1.6.1 Windows native hardware/kernel hardening baseline
     in property <bool> hvci-enabled: false;
     in property <bool> secure-boot-enabled: false;
     in property <bool> ucpd-enabled: false;
+    in property <bool> credential-guard-enabled: false;
+    in property <bool> lsa-run-as-ppl-enabled: false;
 
     // v1.1.5 Zero-Trust Tamper PIN state
     in property <bool> pin-configured: false;
@@ -321,6 +323,24 @@ export component SettingsPage inherits Rectangle {
                                 : (I18n.zh ? "UCPD 默认程序保护: 未启用" : "UCPD UserChoice Guard: OFF");
                             fg: root.ucpd-enabled ? Theme.success : Theme.warning;
                             bg: root.ucpd-enabled ? Theme.success-soft : Theme.warning-soft;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        PillBadge {
+                            text: root.credential-guard-enabled
+                                ? (I18n.zh ? "Credential Guard (VBS): 已开启" : "Credential Guard (VBS): ON")
+                                : (I18n.zh ? "Credential Guard (VBS): 未开启" : "Credential Guard (VBS): OFF");
+                            fg: root.credential-guard-enabled ? Theme.success : Theme.text-muted;
+                            bg: root.credential-guard-enabled ? Theme.success-soft : Theme.bg-elevated;
+                        }
+                        PillBadge {
+                            text: root.lsa-run-as-ppl-enabled
+                                ? (I18n.zh ? "LSA 保护 (RunAsPPL): 已开启" : "LSA Protection (RunAsPPL): ON")
+                                : (I18n.zh ? "LSA 保护 (RunAsPPL): 未开启" : "LSA Protection (RunAsPPL): OFF");
+                            fg: root.lsa-run-as-ppl-enabled ? Theme.success : Theme.text-muted;
+                            bg: root.lsa-run-as-ppl-enabled ? Theme.success-soft : Theme.bg-elevated;
                         }
                     }
                 }

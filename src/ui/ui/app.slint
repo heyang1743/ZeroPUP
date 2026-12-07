@@ -58,7 +58,7 @@ export component AppWindow inherits Window {
     in-out property <bool> is-maximized: false;
     in-out property <int> active-page: 0;
     in-out property <bool> sidebar-collapsed: false;
-    in property <string> app-version: "1.1.6";
+    in property <string> app-version: "1.1.6.1";
     in property <bool> connected: false;
     in property <bool> service-installed: false;
     in property <bool> service-running: false;
@@ -84,6 +84,8 @@ export component AppWindow inherits Window {
     in property <bool> hvci-enabled: false;
     in property <bool> secure-boot-enabled: false;
     in property <bool> ucpd-enabled: false;
+    in property <bool> credential-guard-enabled: false;
+    in property <bool> lsa-run-as-ppl-enabled: false;
     in property <bool> pin-configured: false;
     in property <int> paused-minutes-left: 0;
     in property <int> pup-rules-count: 0;
@@ -713,6 +715,8 @@ export component AppWindow inherits Window {
                         hvci-enabled: root.hvci-enabled;
                         secure-boot-enabled: root.secure-boot-enabled;
                         ucpd-enabled: root.ucpd-enabled;
+                        credential-guard-enabled: root.credential-guard-enabled;
+                        lsa-run-as-ppl-enabled: root.lsa-run-as-ppl-enabled;
                         pin-configured: root.pin-configured;
 
                         reload-rules => { root.reload-rules(); }

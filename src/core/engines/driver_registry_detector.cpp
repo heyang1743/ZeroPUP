@@ -179,6 +179,24 @@ std::optional<DetectionHit> DriverAndRegistryDetector::evaluate(const InspectCon
     }
 
     // -------------------------------------------------------------------------
+    // 2.5. PPLhost / Service Downgrade Defense (WindowsService abnormal svchost.exe)
+    // -------------------------------------------------------------------------
+    if (kind == TargetKind::WindowsService) {
+        const std::string metaLow = toLowerAscii(wideToUtf8(ctx.target.extraMeta));
+        const bool abnormalSvchost = (metaLow.find("abnormal_svchost_path") != std::string::npos)
+                || ((pathLower == "svchost.exe" || pathLower.ends_with("\\svchost.exe"))
+                        && !ctx.target.filePath.empty()
+                        && !isUnderWindowsSystemDir(ctx.target.filePath));
+        if (abnormalSvchost) {
+            return makeHit(ctx, "HIJACK.Service.AbnormalSvchostPath",
+                    "Service Runs svchost.exe Outside Windows System Directory", "hijack", Severity::High,
+                    "Service '" + svcNameLower + "' executes svchost.exe outside System32/SysWOW64 ("
+                            + wideToUtf8(ctx.target.filePath)
+                            + ") — matches PPLhost downgraded svchost sideloading pattern.");
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // 3. Kernel Driver & Minifilter Driver specific heuristics
     // -------------------------------------------------------------------------
     if (kind == TargetKind::KernelDriver || kind == TargetKind::MinifilterDriver) {
@@ -260,9 +278,43 @@ std::optional<DetectionHit> DriverAndRegistryDetector::evaluate(const InspectCon
     }
 
     // -------------------------------------------------------------------------
-    // 5. svchost Parameters\ServiceDll Hijack (non-critical services)
+    // 5. svchost Parameters\ServiceDll & PPLhost ServiceMain / LaunchProtected Hijack
     // -------------------------------------------------------------------------
     if (kind == TargetKind::ServiceDllHijack) {
+        const std::string metaLow = toLowerAscii(wideToUtf8(ctx.target.extraMeta));
+        const bool isPplLaunched = (metaLow.find("ppl=1") != std::string::npos
+                || metaLow.find("ppl=2") != std::string::npos
+                || metaLow.find("ppl=3") != std::string::npos);
+        const bool isLocalSystemObj = (metaLow.find("obj=localsystem") != std::string::npos
+                || metaLow.find("obj=nt authority\\system") != std::string::npos);
+        const bool hasDebugPriv = (metaLow.find("debug=1") != std::string::npos);
+
+        // 5a. Known abused custom ServiceMain export (PPLhost Path 2: werui.dll!WerUIReportSilentProcessExit)
+        if (metaLow.find("main=weruireportsilentprocessexit") != std::string::npos) {
+            return makeHit(ctx, "HIJACK.Service.AbusedServiceMain",
+                    "Abused Custom ServiceMain Export (PPLhost Pattern)", "hijack", Severity::High,
+                    "Service '" + svcNameLower
+                            + "' configures custom ServiceMain=WerUIReportSilentProcessExit (memory dump / PPL abuse vector).");
+        }
+
+        // 5b. PPLhost Path 1: Legacy non-PPL NetworkService (TapiSrv) escalated to LaunchProtected + SYSTEM/SeDebugPrivilege
+        if (svcNameLower == "tapisrv" && isPplLaunched && (isLocalSystemObj || hasDebugPriv)) {
+            return makeHit(ctx, "HIJACK.Service.PplDowngradeTamper",
+                    "Windows Service Escalated to PPL + SYSTEM/SeDebug (PPLhost Pattern)", "hijack", Severity::High,
+                    "Service 'TapiSrv' has anomalous LaunchProtected!=0 combined with "
+                            + std::string(isLocalSystemObj ? "LocalSystem " : "")
+                            + std::string(hasDebugPriv ? "SeDebugPrivilege " : "")
+                            + "(matches PPLhost CVE-2024-26230 service tampering).");
+        }
+
+        // 5c. LaunchProtected service loading ServiceDll from outside System32/SysWOW64 (defeats downgraded Microsoft .cat DLLs)
+        if (isPplLaunched && !ctx.target.filePath.empty() && !isUnderWindowsSystemDir(ctx.target.filePath)) {
+            return makeHit(ctx, "HIJACK.Service.PplExternalServiceDll",
+                    "PPL Service Loads ServiceDll Outside System32", "hijack", Severity::High,
+                    "LaunchProtected service '" + svcNameLower + "' loads ServiceDll outside System32: "
+                            + wideToUtf8(ctx.target.filePath) + ".");
+        }
+
         for (const auto &signer : allSigners) {
             const std::string sLow = toLowerAscii(signer);
             for (const auto &r : ctx.rules.pupSigners) {

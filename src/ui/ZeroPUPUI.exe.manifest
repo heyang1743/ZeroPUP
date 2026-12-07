@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="heyang1743.ZeroPUP.UI" version="1.1.6.0" processorArchitecture="*"/>
+  <assemblyIdentity type="win32" name="heyang1743.ZeroPUP.UI" version="1.1.6.1" processorArchitecture="*"/>
   <description>ZeroPUP Lightweight PUP Guard Desktop UI</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>

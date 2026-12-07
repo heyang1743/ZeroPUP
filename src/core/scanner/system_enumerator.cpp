@@ -331,13 +331,48 @@ void enumServicesAndDriversDeep(std::vector<ScanTarget> &out)
                 out.push_back(std::move(t));
             }
         } else if ((svcType & 0x30u) != 0) {
-            // 2. Win32 service — check Parameters\ServiceDll for svchost services!
-            std::wstring exe = extractExecutableFromCommandLine(rawImg);
+            // 2. Win32 service — check ImagePath (abnormal svchost.exe) + Parameters\ServiceDll / ServiceMain + PPLhost metadata
+            std::wstring exe = normalizeNtDevicePath(extractExecutableFromCommandLine(rawImg));
             std::wstring exeLow = toLowerWide(exe);
             bool hasServiceDll = false;
 
+            DWORD launchProtected = 0;
+            readRegDwordValue(hSvc, L"LaunchProtected", launchProtected);
+            std::wstring objName;
+            readRegStringValue(hSvc, L"ObjectName", objName);
+            const std::wstring objLow = toLowerWide(objName);
+            bool hasDebugPriv = false;
+            for (const auto &priv : readRegMultiSzValue(hSvc, L"RequiredPrivileges")) {
+                if (toLowerWide(priv) == L"sedebugprivilege") {
+                    hasDebugPriv = true;
+                    break;
+                }
+            }
+
+            // PPLhost Path 2 guard: svchost.exe launched from outside System32/SysWOW64 (e.g. downgraded signed svchost)
+            const bool isSvchostBinary = (exeLow == L"svchost.exe" || exeLow.ends_with(L"\\svchost.exe"));
+            if (isSvchostBinary && !exe.empty() && !isUnderWindowsSystemDir(exe)) {
+                ScanTarget t;
+                t.kind = TargetKind::WindowsService;
+                t.displayName = wideToUtf8(dispName);
+                t.commandLine = rawImg;
+                t.filePath = exe;
+                t.extraLocation = svcName;
+                t.extraValueName = L"ImagePath";
+                t.extraMeta = L"abnormal_svchost_path";
+                t.serviceType = svcType;
+                out.push_back(std::move(t));
+            }
+
+            std::wstring serviceMain;
             HKEY hParams = nullptr;
             if (RegOpenKeyExW(hSvc, L"Parameters", 0, KEY_READ, &hParams) == ERROR_SUCCESS) {
+                readRegStringValue(hParams, L"ServiceMain", serviceMain);
+                std::wstring meta = L"ppl=" + std::to_wstring(launchProtected)
+                        + L";obj=" + objLow
+                        + L";debug=" + (hasDebugPriv ? L"1" : L"0")
+                        + L";main=" + toLowerWide(serviceMain);
+
                 std::wstring rawDll;
                 if (readRegStringValue(hParams, L"ServiceDll", rawDll)) {
                     hasServiceDll = true;
@@ -349,6 +384,19 @@ void enumServicesAndDriversDeep(std::vector<ScanTarget> &out)
                     t.commandLine = rawDll;
                     t.extraLocation = svcName;
                     t.extraValueName = L"ServiceDll";
+                    t.extraMeta = meta;
+                    t.serviceType = svcType;
+                    out.push_back(std::move(t));
+                } else if (!serviceMain.empty()
+                        && toLowerWide(serviceMain) == L"weruireportsilentprocessexit") {
+                    ScanTarget t;
+                    t.kind = TargetKind::ServiceDllHijack;
+                    t.displayName = wideToUtf8(svcName) + " (ServiceMain)";
+                    t.filePath = exe;
+                    t.commandLine = serviceMain;
+                    t.extraLocation = svcName;
+                    t.extraValueName = L"ServiceMain";
+                    t.extraMeta = meta;
                     t.serviceType = svcType;
                     out.push_back(std::move(t));
                 }
@@ -356,12 +404,12 @@ void enumServicesAndDriversDeep(std::vector<ScanTarget> &out)
             }
 
             if (!hasServiceDll && exeLow.find(L"\\windows\\system32\\svchost.exe") == std::wstring::npos
-                    && !exe.empty()) {
+                    && !exe.empty() && !(isSvchostBinary && !isUnderWindowsSystemDir(exe))) {
                 ScanTarget t;
                 t.kind = TargetKind::WindowsService;
                 t.displayName = wideToUtf8(dispName);
                 t.commandLine = rawImg;
-                t.filePath = normalizeNtDevicePath(exe);
+                t.filePath = exe;
                 t.extraLocation = svcName;
                 t.extraValueName = L"ImagePath";
                 t.serviceType = svcType;

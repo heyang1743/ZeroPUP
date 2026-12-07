@@ -2,7 +2,7 @@
 ; Installer-only architecture: installs to Program Files\ZeroPUP + LocalSystem ZeroPUPGuardSvc + ProgramData\ZeroPUP
 
 #ifndef APP_VERSION
-  #define APP_VERSION "1.1.6"
+  #define APP_VERSION "1.1.6.1"
 #endif
 
 #ifndef BUILD_DIR
@@ -30,7 +30,7 @@ SetupMutex=Global\ZeroPUPSetupMutex
 AppName={#APP_NAME}
 AppVersion={#APP_VERSION}
 AppVerName={#APP_NAME} {#APP_VERSION}
-VersionInfoVersion={#APP_VERSION}.0
+VersionInfoVersion={#APP_VERSION}
 AppPublisher={#APP_PUBLISHER}
 AppPublisherURL={#APP_URL}
 AppSupportURL={#APP_URL}/issues

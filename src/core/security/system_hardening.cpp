@@ -48,6 +48,22 @@ SystemHardeningStatus querySystemHardeningStatus()
         st.ucpdEnabled = (val != SERVICE_DISABLED);
     }
 
+    // Credential Guard (VBS VTL 1 LSAISO isolation): check LsaCfgFlags >= 1 or DeviceGuard Scenario Enabled == 1
+    if (readHklmDword(L"SYSTEM\\CurrentControlSet\\Control\\Lsa", L"LsaCfgFlags", val) && val >= 1) {
+        st.credentialGuardEnabled = true;
+    } else if (readHklmDword(
+                       L"SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\CredentialGuard",
+                       L"Enabled", val)
+            && val == 1) {
+        st.credentialGuardEnabled = true;
+    }
+
+    // LSA Protection (RunAsPPL = 1 with UEFI lock, or 2 without UEFI lock)
+    if (readHklmDword(L"SYSTEM\\CurrentControlSet\\Control\\Lsa", L"RunAsPPL", val)
+            && (val == 1 || val == 2)) {
+        st.lsaRunAsPplEnabled = true;
+    }
+
     return st;
 }
 

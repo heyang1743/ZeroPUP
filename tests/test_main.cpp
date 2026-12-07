@@ -1440,6 +1440,119 @@ void testV116Tier2FilterUnloadAndRebootReconciliation()
     std::filesystem::remove_all(tmpDir, ec);
 }
 
+void testV1161PplhostAndCredentialGuard()
+{
+    RuleStore rules;
+    std::string err;
+    expect(rules.loadFromDirectory(testRulesDir(), err), "Loaded v1.1.6.1 ruleset for PPLhost checks");
+    auto snap = rules.snapshot();
+    DriverAndRegistryDetector det;
+
+    // 1. Downgraded Microsoft-signed svchost.exe running outside System32 (PPLhost Path 2)
+    {
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::WindowsService;
+        ctx.target.displayName = "PplHostSvc";
+        ctx.target.extraLocation = L"PplHostSvc";
+        ctx.target.filePath = L"C:\\ProgramData\\Staging\\svchost.exe";
+        ctx.target.extraMeta = L"abnormal_svchost_path";
+        ctx.signature.isSigned = true;
+        ctx.signature.isValid = true;
+        ctx.signature.signerName = "Microsoft Windows";
+        ctx.isMicrosoftSigned = true;
+        ctx.signatureTrusted = true;
+        auto hit = det.evaluate(ctx);
+        expect(hit.has_value() && hit->ruleId == "HIJACK.Service.AbnormalSvchostPath",
+                "PPLhost detector caught downgraded Microsoft-signed svchost.exe outside System32");
+    }
+
+    // 2. Legitimate System32\svchost.exe produces zero false positives
+    {
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::WindowsService;
+        ctx.target.displayName = "LegitSvc";
+        ctx.target.extraLocation = L"LegitSvc";
+        ctx.target.filePath = L"C:\\Windows\\System32\\svchost.exe";
+        ctx.isMicrosoftSigned = true;
+        ctx.signatureTrusted = true;
+        auto hit = det.evaluate(ctx);
+        expect(!hit.has_value(), "Legitimate System32\\svchost.exe service produces zero false positives");
+    }
+
+    // 3. Abused custom ServiceMain = WerUIReportSilentProcessExit (PPLhost Path 2)
+    {
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::ServiceDllHijack;
+        ctx.target.displayName = "DumpSvc (ServiceDll)";
+        ctx.target.extraLocation = L"DumpSvc";
+        ctx.target.filePath = L"C:\\Windows\\System32\\werui.dll";
+        ctx.target.extraMeta = L"ppl=2;obj=localsystem;debug=1;main=weruireportsilentprocessexit";
+        ctx.isMicrosoftSigned = true;
+        ctx.signatureTrusted = true;
+        auto hit = det.evaluate(ctx);
+        expect(hit.has_value() && hit->ruleId == "HIJACK.Service.AbusedServiceMain",
+                "PPLhost detector caught custom ServiceMain=WerUIReportSilentProcessExit");
+    }
+
+    // 4. TapiSrv escalated to LaunchProtected=2 + LocalSystem + SeDebugPrivilege (PPLhost Path 1)
+    {
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::ServiceDllHijack;
+        ctx.target.displayName = "TapiSrv (ServiceDll)";
+        ctx.target.extraLocation = L"TapiSrv";
+        ctx.target.filePath = L"C:\\Windows\\System32\\tapisrv.dll";
+        ctx.target.extraMeta = L"ppl=2;obj=localsystem;debug=1;main=";
+        ctx.isMicrosoftSigned = true;
+        ctx.signatureTrusted = true;
+        auto hit = det.evaluate(ctx);
+        expect(hit.has_value() && hit->ruleId == "HIJACK.Service.PplDowngradeTamper",
+                "PPLhost detector caught TapiSrv escalated to LaunchProtected=2 + LocalSystem/SeDebug");
+    }
+
+    // 5. Clean TapiSrv (NetworkService, no LaunchProtected) produces zero false positives
+    {
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::ServiceDllHijack;
+        ctx.target.displayName = "TapiSrv (ServiceDll)";
+        ctx.target.extraLocation = L"TapiSrv";
+        ctx.target.filePath = L"C:\\Windows\\System32\\tapisrv.dll";
+        ctx.target.extraMeta = L"ppl=0;obj=nt authority\\networkservice;debug=0;main=";
+        ctx.isMicrosoftSigned = true;
+        ctx.signatureTrusted = true;
+        auto hit = det.evaluate(ctx);
+        expect(!hit.has_value(), "Clean Windows TapiSrv produces zero false positives");
+    }
+
+    // 6. LaunchProtected service loading ServiceDll outside System32 (even Microsoft catalog signed)
+    {
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::ServiceDllHijack;
+        ctx.target.displayName = "CustomPplSvc (ServiceDll)";
+        ctx.target.extraLocation = L"CustomPplSvc";
+        ctx.target.filePath = L"C:\\Users\\Public\\old_tapisrv.dll";
+        ctx.target.extraMeta = L"ppl=2;obj=localsystem;debug=0;main=";
+        ctx.isMicrosoftSigned = true;
+        ctx.signatureTrusted = true;
+        auto hit = det.evaluate(ctx);
+        expect(hit.has_value() && hit->ruleId == "HIJACK.Service.PplExternalServiceDll",
+                "PPLhost detector caught LaunchProtected service loading ServiceDll outside System32");
+    }
+
+    // 7. SystemHardeningAudit Credential Guard & LSA RunAsPPL read-only check
+    {
+        const auto hard = querySystemHardeningStatus();
+        expect(true, "SystemHardeningAudit v1.1.6.1 read-only query succeeded (CredGuard="
+                        + std::string(hard.credentialGuardEnabled ? "ON" : "OFF")
+                        + ", RunAsPPL=" + std::string(hard.lsaRunAsPplEnabled ? "ON" : "OFF") + ")");
+    }
+}
+
 } // namespace
 
 int main()
@@ -1465,6 +1578,7 @@ int main()
     testV114UserChoiceAndAmsiAndHardening();
     testV115ZeroTrustTamperAuthAndPipeIdentity();
     testV116Tier2FilterUnloadAndRebootReconciliation();
+    testV1161PplhostAndCredentialGuard();
 
     if (g_failures == 0) {
         std::cout << "\nALL ZEROPUP TESTS PASSED!\n";

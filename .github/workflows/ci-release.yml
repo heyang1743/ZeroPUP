@@ -46,7 +46,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $cmMatch = Select-String -Path 'CMakeLists.txt' -Pattern 'project\(ZeroPUP\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)'
+          $cmMatch = Select-String -Path 'CMakeLists.txt' -Pattern 'project\(ZeroPUP\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?)'
           if (-not $cmMatch) { throw "Failed to parse project(ZeroPUP VERSION x.y.z) from CMakeLists.txt" }
           $cmakeVer = $cmMatch.Matches[0].Groups[1].Value
           $ver = if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME.StartsWith('v')) {

@@ -524,7 +524,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int)
                 const bool selfDef = res.get("self_defense_enabled").asBool(true);
                 SelfDefense::setProcessProtected(selfDef);
                 w->set_connected(true);
-                w->set_app_version(slint::SharedString(res.get("version").asString("1.1.6")));
+                w->set_app_version(slint::SharedString(res.get("version").asString("1.1.6.1")));
                 const int ring0Count = res.get("ring0_resistance_count").asInt(0);
                 const std::string recSummary = res.get("last_reboot_reconcile_summary").asString();
                 if (!recSummary.empty() && *shownReconcileSummary != recSummary) {
@@ -551,6 +551,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int)
                 w->set_hvci_enabled(res.get("hvci_enabled").asBool(false));
                 w->set_secure_boot_enabled(res.get("secure_boot_enabled").asBool(false));
                 w->set_ucpd_enabled(res.get("ucpd_enabled").asBool(false));
+                w->set_credential_guard_enabled(res.get("credential_guard_enabled").asBool(false));
+                w->set_lsa_run_as_ppl_enabled(res.get("lsa_run_as_ppl_enabled").asBool(false));
                 w->set_pin_configured(res.get("pin_configured").asBool(false));
                 w->set_paused_minutes_left(res.get("paused_minutes_left").asInt(0));
                 w->set_pup_rules_count(res.get("pup_rules_count").asInt(0));

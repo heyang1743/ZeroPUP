@@ -40,7 +40,7 @@ namespace zeropup {
 
 namespace {
 
-constexpr const char *kAppVersion = "1.1.6";
+constexpr const char *kAppVersion = "1.1.6.1";
 
 std::unordered_set<std::wstring> queryLoadedKernelDriverPathsLower()
 {
@@ -745,11 +745,13 @@ private:
             res.set("integrity_sealed_count", static_cast<int>(m_integrity.sealedCount()));
             res.set("tamper_heals_count", static_cast<int>(m_integrity.totalHeals()));
 
-            // v1.1.4 Windows native kernel/hardware anti-tamper baseline status
+            // v1.1.4 / v1.1.6.1 Windows native kernel/hardware anti-tamper baseline status
             const auto hard = querySystemHardeningStatus();
             res.set("hvci_enabled", hard.hvciEnabled);
             res.set("secure_boot_enabled", hard.secureBootEnabled);
             res.set("ucpd_enabled", hard.ucpdEnabled);
+            res.set("credential_guard_enabled", hard.credentialGuardEnabled);
+            res.set("lsa_run_as_ppl_enabled", hard.lsaRunAsPplEnabled);
 
             // v1.1.5 Zero-trust Tamper Auth telemetry
             const auto authSt = m_tamperAuth.status();
