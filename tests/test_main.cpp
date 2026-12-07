@@ -21,6 +21,7 @@
 #include "core/security/tamper_auth.h"
 #include "guard/registry_monitor.h"
 #include "guard/rpc_server.h"
+#include "ui_hash_pin.h"
 
 #include <windows.h>
 #include <aclapi.h>
@@ -1292,6 +1293,19 @@ void testV115ZeroTrustTamperAuthAndPipeIdentity()
     // 5. Safe Mode gate: normal desktop/CI environment must NOT report Safe Mode
     expect(!TamperAuth::isWindowsSafeMode(),
             "Safe Mode reset gate reports SM_CLEANBOOT == 0 in normal Windows session");
+
+    // 6. Compile-time ZeroPUPUI.exe SHA-256 pin verification (prevents offline UI binary swap)
+    if (kHasCompileTimeUiHashPin) {
+        const std::string pinned = toLowerAscii(kPinnedUiSha256 ? std::string(kPinnedUiSha256) : std::string());
+        expect(pinned.size() == 64, "Compile-time pinned ZeroPUPUI.exe SHA-256 is 64 hex chars");
+        const std::filesystem::path uiPath = std::filesystem::path(getExecutableDir()) / L"ZeroPUPUI.exe";
+        if (std::filesystem::is_regular_file(uiPath, ec)) {
+            const std::string actualUiHash = toLowerAscii(sha256File(uiPath.wstring()));
+            expect(actualUiHash == pinned,
+                    "Compile-time pinned SHA-256 matches built ZeroPUPUI.exe byte-for-byte ("
+                            + pinned.substr(0, 12) + ")");
+        }
+    }
 
     std::filesystem::remove_all(tmpDir, ec);
 }

@@ -92,7 +92,34 @@ target_link_libraries(zeropup_core PUBLIC
     fltlib
 )
 
-# 3. Windows Service daemon (ZeroPUPGuard.exe)
+# 3. Native Slint C++20 lightweight desktop UI (ZeroPUPUI.exe)
+# Built BEFORE ZeroPUPGuard so ZeroPUPUI.exe's exact SHA-256 is pinned into ZeroPUPGuard at compile time!
+set(ZEROPUP_GENERATED_DIR "${CMAKE_BINARY_DIR}/generated")
+set(ZEROPUP_UI_HASH_HEADER "${ZEROPUP_GENERATED_DIR}/ui_hash_pin.h")
+file(MAKE_DIRECTORY "${ZEROPUP_GENERATED_DIR}")
+if (NOT EXISTS "${ZEROPUP_UI_HASH_HEADER}")
+    file(WRITE "${ZEROPUP_UI_HASH_HEADER}"
+"#pragma once
+namespace zeropup {
+inline constexpr bool kHasCompileTimeUiHashPin = false;
+inline constexpr const char *kPinnedUiSha256 = \"\";
+} // namespace zeropup
+")
+endif()
+
+if (ZEROPUP_BUILD_UI)
+    add_subdirectory(src/ui)
+    add_custom_target(generate_ui_hash_pin ALL
+        COMMAND ${CMAKE_COMMAND}
+            -DUI_EXE=$<TARGET_FILE:ZeroPUPUI>
+            -DOUT_FILE=${ZEROPUP_UI_HASH_HEADER}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_ui_hash.cmake
+        DEPENDS ZeroPUPUI
+        COMMENT "Computing compile-time SHA-256 pin for ZeroPUPUI.exe"
+    )
+endif()
+
+# 4. Windows Service daemon (ZeroPUPGuard.exe)
 add_executable(ZeroPUPGuard
     src/guard/main.cpp
     src/guard/service_host.h
@@ -107,7 +134,11 @@ add_executable(ZeroPUPGuard
     src/guard/rpc_server.cpp
     src/guard/ZeroPUPGuard.rc
 )
+target_include_directories(ZeroPUPGuard PRIVATE "${ZEROPUP_GENERATED_DIR}")
 target_link_libraries(ZeroPUPGuard PRIVATE zeropup_core zeropup_common)
+if (ZEROPUP_BUILD_UI)
+    add_dependencies(ZeroPUPGuard generate_ui_hash_pin)
+endif()
 if (MSVC)
     target_compile_options(ZeroPUPGuard PRIVATE $<$<CONFIG:Release>:/guard:cf>)
     target_link_options(ZeroPUPGuard PRIVATE
@@ -139,11 +170,6 @@ if (MSVC)
     endif()
 endif()
 
-# 4. Native Slint C++20 lightweight desktop UI (ZeroPUPUI.exe)
-if (ZEROPUP_BUILD_UI)
-    add_subdirectory(src/ui)
-endif()
-
 # 5. Unit & Integration Tests
 if (ZEROPUP_BUILD_TESTS)
     enable_testing()
@@ -154,8 +180,12 @@ if (ZEROPUP_BUILD_TESTS)
         src/guard/rpc_server.h
         src/guard/rpc_server.cpp
     )
+    target_include_directories(zeropup_tests PRIVATE "${ZEROPUP_GENERATED_DIR}")
     target_link_libraries(zeropup_tests PRIVATE zeropup_core zeropup_common)
     target_compile_definitions(zeropup_tests PRIVATE ZEROPUP_SOURCE_RULES_DIR=L"${CMAKE_CURRENT_SOURCE_DIR}/rules")
     add_dependencies(zeropup_tests sync_zeropup_rules)
+    if (ZEROPUP_BUILD_UI)
+        add_dependencies(zeropup_tests generate_ui_hash_pin)
+    endif()
     add_test(NAME zeropup_tests COMMAND zeropup_tests)
 endif()

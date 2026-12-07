@@ -21,12 +21,14 @@
 #include "guard/registry_monitor.h"
 #include "guard/rpc_server.h"
 #include "guard/service_host.h"
+#include "ui_hash_pin.h"
 
 #include <windows.h>
 #include <psapi.h>
 
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <mutex>
@@ -203,12 +205,20 @@ public:
         clientBaseline.expectedGuardSha256 = sha256File(clientBaseline.expectedGuardPath);
         clientBaseline.expectedUiPath = normalizePath(
                 (std::filesystem::path(m_installDir) / L"ZeroPUPUI.exe").wstring());
-        clientBaseline.expectedUiSha256 = sha256File(clientBaseline.expectedUiPath);
+        if (kHasCompileTimeUiHashPin && kPinnedUiSha256 && std::strlen(kPinnedUiSha256) == 64) {
+            clientBaseline.expectedUiSha256 = kPinnedUiSha256;
+            m_uiHashCompileTimePinned = true;
+        } else {
+            // Headless-only build fallback when ZeroPUPUI was not built alongside ZeroPUPGuard
+            clientBaseline.expectedUiSha256 = sha256File(clientBaseline.expectedUiPath);
+            m_uiHashCompileTimePinned = false;
+        }
         m_rpc.setTrustedBaseline(clientBaseline);
         logInfo("GuardDaemon", "Sealed trusted RPC client baseline: UI="
                 + (clientBaseline.expectedUiSha256.empty()
                         ? std::string("missing")
-                        : clientBaseline.expectedUiSha256.substr(0, 12)));
+                        : clientBaseline.expectedUiSha256.substr(0, 12))
+                + (m_uiHashCompileTimePinned ? " [compile-time pinned]" : " [runtime fallback]"));
 
         sealAllProtectedFiles();
         return true;
@@ -745,6 +755,7 @@ private:
             const auto authSt = m_tamperAuth.status();
             res.set("pin_configured", authSt.pinConfigured);
             res.set("auth_lockout_remaining_sec", authSt.lockoutRemainingSec);
+            res.set("ui_hash_compile_time_pinned", m_uiHashCompileTimePinned);
 
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
@@ -1412,6 +1423,7 @@ private:
 
     bool m_serviceMode = false;
     bool m_maintenanceUnlocked = false;
+    bool m_uiHashCompileTimePinned = false;
     uint64_t m_maintenanceUnlockUntilTick = 0;
     std::wstring m_installDir;
     std::wstring m_dataDir;
