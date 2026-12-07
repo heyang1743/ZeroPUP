@@ -284,6 +284,18 @@ bool installWindowsService(const std::wstring &exePath, std::string &outError)
                     SERVICE_ERROR_NORMAL, cmd.c_str(), nullptr, nullptr, nullptr,
                     nullptr, nullptr, kServiceDisplayName);
             configureScmRecovery(svc);
+            // If an older ZeroPUPGuardSvc instance is still running (e.g. upgraded from a different path),
+            // stop it cleanly before starting so the newly installed binary actually takes over!
+            SERVICE_STATUS_PROCESS ssp {};
+            DWORD needed = 0;
+            if (QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO,
+                        reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &needed)
+                    && ssp.dwCurrentState != SERVICE_STOPPED) {
+                SERVICE_STATUS st {};
+                if (ControlService(svc, SERVICE_CONTROL_STOP, &st)) {
+                    waitForServiceStopped(svc, 8000);
+                }
+            }
             bool started = StartServiceW(svc, 0, nullptr) != FALSE
                     || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING;
             if (!started) {

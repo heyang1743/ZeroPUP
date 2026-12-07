@@ -215,7 +215,14 @@ int runStandaloneMaintenanceAuth(const std::wstring &reason)
                         w->set_auth_code_input("");
                         w->set_auth_error(slint::SharedString(keepErr));
                     } else {
-                        w->set_auth_error(slint::SharedString(err));
+                        std::string friendlyErr = err;
+                        if (err.find("Unknown RPC method") != std::string::npos) {
+                            const bool zh = w->global<I18n>().get_zh();
+                            friendlyErr = zh
+                                    ? "当前后台运行的是旧版 ZeroPUPGuardSvc（不支持动态验证码），请先停止旧版服务或重新运行最新版安装包更新服务。"
+                                    : "Running ZeroPUPGuardSvc is an older version (pre-v1.1.5) without challenge auth. Please stop the old service or re-run the latest installer.";
+                        }
+                        w->set_auth_error(slint::SharedString(friendlyErr));
                     }
                 }
             });
@@ -711,7 +718,14 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int)
                         w->set_auth_code_input("");
                         w->set_auth_error(slint::SharedString(keepErr));
                     } else {
-                        w->set_auth_error(slint::SharedString(err));
+                        std::string friendlyErr = err;
+                        if (err.find("Unknown RPC method") != std::string::npos) {
+                            const bool zh = w->global<I18n>().get_zh();
+                            friendlyErr = zh
+                                    ? "当前后台运行的是旧版 ZeroPUPGuardSvc（不支持动态验证码），请先停止旧版服务或重新运行最新版安装包更新服务。"
+                                    : "Running ZeroPUPGuardSvc is an older version (pre-v1.1.5) without challenge auth. Please stop the old service or re-run the latest installer.";
+                        }
+                        w->set_auth_error(slint::SharedString(friendlyErr));
                     }
                 }
             });

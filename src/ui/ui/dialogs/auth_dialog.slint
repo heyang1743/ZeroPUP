@@ -71,10 +71,14 @@ export component AuthChallengePanel inherits Card {
     callback cancelled();
 
     border-color: Theme.accent;
+    height: panel-layout.preferred-height;
 
-    VerticalLayout {
+    TouchArea {}
+
+    panel-layout := VerticalLayout {
         padding: 22px;
         spacing: 14px;
+        alignment: start;
 
         // Header
         HorizontalLayout {
@@ -118,7 +122,8 @@ export component AuthChallengePanel inherits Card {
 
         // Server-rendered anti-OCR 6-digit bitmap (plaintext never leaves LocalSystem service)
         VerticalLayout {
-            spacing: 6px;
+            spacing: 8px;
+            alignment: start;
             Text {
                 text: I18n.zh ? "1. 请输入下方 6 位动态图形验证码" : "1. Enter the 6-digit dynamic visual code";
                 color: Theme.text-secondary;
@@ -182,6 +187,7 @@ export component AuthChallengePanel inherits Card {
         // Current / Maintenance PIN field (shown when PIN is configured)
         if root.pin-required : VerticalLayout {
             spacing: 6px;
+            alignment: start;
             Text {
                 text: root.mode == "manage-pin"
                     ? (I18n.zh ? "2. 输入当前维护密码（Tamper PIN）" : "2. Enter current Maintenance PIN")
@@ -205,6 +211,7 @@ export component AuthChallengePanel inherits Card {
         // New PIN fields (manage-pin mode only)
         if root.mode == "manage-pin" : VerticalLayout {
             spacing: 6px;
+            alignment: start;
             Text {
                 text: I18n.zh ? "设置新维护密码（4~32 位，可选）" : "New Maintenance PIN (4-32 chars)";
                 color: Theme.text-secondary;
@@ -327,6 +334,7 @@ export component AuthChallengeDialog inherits Rectangle {
 
     AuthChallengePanel {
         width: min(468px, parent.width - 40px);
+        height: min(self.preferred-height, parent.height - 40px);
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
 

@@ -214,7 +214,7 @@ export component SoftButton inherits Rectangle {
 }
 
 export component ToggleSwitch inherits Rectangle {
-    in-out property <bool> checked: false;
+    in property <bool> checked: false;
     in property <bool> enabled: true;
     callback toggled(bool);
 
@@ -240,8 +240,7 @@ export component ToggleSwitch inherits Rectangle {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : default;
         clicked => {
-            root.checked = !root.checked;
-            root.toggled(root.checked);
+            root.toggled(!root.checked);
         }
     }
 }
