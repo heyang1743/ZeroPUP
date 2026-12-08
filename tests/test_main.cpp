@@ -6,6 +6,7 @@
 #include "core/engines/engine_registry.h"
 #include "core/engines/pup_metadata_detector.h"
 #include "core/engines/pup_signature_detector.h"
+#include "core/inspect/assoc_resolver.h"
 #include "core/inspect/codesign.h"
 #include "core/inspect/lnk_parser.h"
 #include "core/inspect/pe_metadata.h"
@@ -1553,6 +1554,416 @@ void testV1161PplhostAndCredentialGuard()
     }
 }
 
+void testV117DefaultAppsAndDesktopShell()
+{
+    RuleStore rules;
+    std::string err;
+    expect(rules.loadFromDirectory(testRulesDir(), err), "Loaded v1.1.7 ruleset with desktop_shell_hijack");
+    auto snap = rules.snapshot();
+    expect(!snap.maliciousUrlShortcutPatternsLower.empty(), "Loaded malicious desktop .url patterns");
+    expect(!snap.suspiciousWallpaperPathFragmentsLower.empty(), "Loaded suspicious wallpaper path patterns");
+    expect(snap.protectedDesktopNamespacesLower.size() >= 10, "Loaded protected desktop NameSpace CLSID allowlist");
+
+    // 1. 27 guarded default-app associations across 5 categories
+    expect(watchedDefaultAppAssociations().size() == 27, "Exactly 27 default-app associations are guarded");
+    expect(assocCategoryFromLabel(L"https") == "browser", "https maps to browser category");
+    expect(assocCategoryFromLabel(L".webp") == "image", ".webp maps to image category");
+    expect(assocCategoryFromLabel(L".mkv") == "media", ".mkv maps to media category");
+    expect(assocCategoryFromLabel(L".ofd") == "document", ".ofd maps to document category");
+    expect(assocCategoryFromLabel(L".7z") == "archive", ".7z maps to archive category");
+
+    // 2. ProgId -> real EXE reverse resolution (sandbox HKCU\Software\Classes with CurVer + UWP check)
+    {
+        const std::wstring baseProg = L"ZeroPUP_V117_BaseProg";
+        const std::wstring verProg = L"ZeroPUP_V117_VerProg.1";
+        HKEY hCurVer = nullptr;
+        HKEY hCmd = nullptr;
+        bool wroteSandbox = false;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, (L"Software\\Classes\\" + baseProg + L"\\CurVer").c_str(),
+                    0, nullptr, 0, KEY_SET_VALUE, nullptr, &hCurVer, nullptr) == ERROR_SUCCESS
+                && RegCreateKeyExW(HKEY_CURRENT_USER,
+                           (L"Software\\Classes\\" + verProg + L"\\shell\\open\\command").c_str(),
+                           0, nullptr, 0, KEY_SET_VALUE, nullptr, &hCmd, nullptr) == ERROR_SUCCESS) {
+            RegSetValueExW(hCurVer, L"", 0, REG_SZ,
+                    reinterpret_cast<const BYTE *>(verProg.c_str()),
+                    static_cast<DWORD>((verProg.size() + 1) * sizeof(wchar_t)));
+            const std::wstring fakeCmd = L"\"C:\\Windows\\System32\\notepad.exe\" \"%1\"";
+            RegSetValueExW(hCmd, L"", 0, REG_SZ,
+                    reinterpret_cast<const BYTE *>(fakeCmd.c_str()),
+                    static_cast<DWORD>((fakeCmd.size() + 1) * sizeof(wchar_t)));
+            wroteSandbox = true;
+        }
+        if (hCurVer) RegCloseKey(hCurVer);
+        if (hCmd) RegCloseKey(hCmd);
+
+        if (wroteSandbox) {
+            auto res = resolveProgIdForSid(L"", baseProg);
+            expect(res.resolved && !res.isUwpApp && toLowerWide(res.resolvedProgId) == toLowerWide(verProg),
+                    "resolveProgIdForSid followed CurVer indirection cleanly");
+            expect(toLowerWide(res.executablePath).ends_with(L"\\notepad.exe"),
+                    "resolveProgIdForSid extracted backing executable path from shell\\open\\command");
+        }
+        RegDeleteTreeW(HKEY_CURRENT_USER, (L"Software\\Classes\\" + baseProg).c_str());
+        RegDeleteTreeW(HKEY_CURRENT_USER, (L"Software\\Classes\\" + verProg).c_str());
+
+        auto uwpRes = resolveProgIdForSid(L"", L"AppX43hnxtbyyps62jhe9sqpdzxn1790zetc");
+        expect(uwpRes.isUwpApp, "resolveProgIdForSid recognizes UWP AppX* handler for zero false positives");
+    }
+
+    // 3. .url Internet Shortcut parser (pure UTF-8 + disk UTF-16LE)
+    {
+        auto parsed = parseUrlShortcutContent(
+                "[InternetShortcut]\r\nURL=http://tao.itemvs.com/index/active/h/desk/html\r\n"
+                "IconFile=C:\\Temp\\taobao.ico\r\n");
+        expect(parsed.valid && parsed.url == L"http://tao.itemvs.com/index/active/h/desk/html"
+                        && parsed.iconFile == L"C:\\Temp\\taobao.ico",
+                "parseUrlShortcutContent extracted URL and IconFile from [InternetShortcut]");
+    }
+
+    DriverAndRegistryDetector det;
+
+    // 4. UserChoiceHijack 3-tier evaluation (Tier A ProgId, Tier B PUP EXE, Tier C realtime vs static 0-FP)
+    {
+        // Tier A: Known hijack ProgId (XunduPDF)
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::UserChoiceHijack;
+        ctx.target.displayName = "UserChoice (.pdf / PDF & Office)";
+        ctx.target.commandLine = L"XunduPDF.Document";
+        ctx.target.extraMeta = L"assoc=.pdf;cat=document;uwp=0";
+        auto hit = det.evaluate(ctx);
+        expect(hit.has_value() && hit->ruleId == "HIJACK.UserChoice.ProgId",
+                "Tier A detected known PUP ProgId XunduPDF.Document");
+    }
+    {
+        // Tier B: Unknown rebranded ProgId resolving to PUP-signed EXE
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::UserChoiceHijack;
+        ctx.target.displayName = "UserChoice (.jpg / Image Viewer)";
+        ctx.target.commandLine = L"BrandNewRebrandedViewer.jpg";
+        ctx.target.filePath = L"C:\\Program Files\\MysteryViewer\\viewer.exe";
+        ctx.target.extraMeta = L"assoc=.jpg;cat=image;uwp=0";
+        ctx.signature.isSigned = true;
+        ctx.signature.isValid = true;
+        ctx.signature.signerName = "Shanghai 2345 Mobile Technology Co., Ltd.";
+        ctx.signature.allSignerNames = { ctx.signature.signerName };
+        auto hit = det.evaluate(ctx);
+        expect(hit.has_value() && hit->ruleId == "HIJACK.UserChoice.PupHandler",
+                "Tier B caught unknown ProgId via reverse EXE PUP signer attribution");
+    }
+    {
+        // Static scan zero-FP on benign unsigned 3rd-party player in Program Files
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::UserChoiceHijack;
+        ctx.target.displayName = "UserChoice (.mkv / Video & Audio)";
+        ctx.target.commandLine = L"PotPlayerMini64.mkv";
+        ctx.target.filePath = L"C:\\Program Files\\DAUM\\PotPlayer\\PotPlayerMini64.exe";
+        ctx.target.extraMeta = L"assoc=.mkv;cat=media;uwp=0";
+        auto hit = det.evaluate(ctx);
+        expect(!hit.has_value(),
+                "Static scan produces zero false positives on benign 3rd-party media player");
+    }
+    {
+        // Static scan zero-FP on per-user unsigned open-source Chromium in AppData\Local
+        std::filesystem::path fakeLocalApp = std::filesystem::path(expandEnvVars(L"%LOCALAPPDATA%"))
+                / L"ZeroPUP_TestLocalChromium_App";
+        std::error_code ec;
+        std::filesystem::create_directories(fakeLocalApp, ec);
+        std::filesystem::path fakeChrome = fakeLocalApp / L"chrome.exe";
+        { std::ofstream(fakeChrome, std::ios::binary) << "MZ"; }
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::UserChoiceHijack;
+        ctx.target.displayName = "UserChoice (https / Browser / Web)";
+        ctx.target.commandLine = L"ChromiumHTM.TEST";
+        ctx.target.filePath = fakeChrome.wstring();
+        ctx.target.extraMeta = L"assoc=https;cat=browser;uwp=0";
+        expect(!det.evaluate(ctx).has_value(),
+                "Static scan produces zero false positives on per-user unsigned AppData\\Local open-source browser");
+        std::filesystem::remove_all(fakeLocalApp, ec);
+
+        // Unsigned default-app binary inside \Temp\ IS caught
+        std::filesystem::path tempEvil = std::filesystem::temp_directory_path() / L"zeropup_v117_temp_viewer.exe";
+        { std::ofstream(tempEvil, std::ios::binary) << "MZ"; }
+        InspectContext tempCtx;
+        tempCtx.rules = snap;
+        tempCtx.target.kind = TargetKind::UserChoiceHijack;
+        tempCtx.target.displayName = "UserChoice (.jpg / Image Viewer)";
+        tempCtx.target.commandLine = L"TempHijackViewer.jpg";
+        tempCtx.target.filePath = tempEvil.wstring();
+        tempCtx.target.extraMeta = L"assoc=.jpg;cat=image;uwp=0";
+        auto tempHit = det.evaluate(tempCtx);
+        expect(tempHit.has_value() && tempHit->ruleId == "HIJACK.UserChoice.PupHandler",
+                "Unsigned default-app binary residing inside \\Temp\\ is caught as HIJACK.UserChoice.PupHandler");
+        std::filesystem::remove(tempEvil, ec);
+    }
+    {
+        // Tier C: Real-time unexpected takeover by non-trusted 3rd-party app alerts cleanly
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::UserChoiceHijack;
+        ctx.target.displayName = "Image Viewer (.jpg, .png, .webp +3)";
+        ctx.target.commandLine = L"UnknownViewer.jpg";
+        ctx.target.baselineValue = L"AppX43hnxtbyyps62jhe9sqpdzxn1790zetc";
+        ctx.target.filePath = L"C:\\Program Files\\UnknownViewer\\img.exe";
+        ctx.target.extraMeta = L"assoc=.jpg;cat=image;uwp=0;realtime=1;count=6";
+        auto hit = det.evaluate(ctx);
+        expect(hit.has_value() && hit->ruleId == "HIJACK.UserChoice.UnexpectedChange",
+                "Tier C fired real-time alert when non-trusted app took over Image Viewer category");
+    }
+    {
+        // Real-time switch to UWP Photos produces zero false positives
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::UserChoiceHijack;
+        ctx.target.displayName = "Image Viewer (.jpg)";
+        ctx.target.commandLine = L"AppX43hnxtbyyps62jhe9sqpdzxn1790zetc";
+        ctx.target.baselineValue = L"PhotoViewer.FileAssoc.Tiff";
+        ctx.target.extraMeta = L"assoc=.jpg;cat=image;uwp=1;realtime=1;count=1";
+        auto hit = det.evaluate(ctx);
+        expect(!hit.has_value(), "Real-time switch to UWP AppX handler produces zero false positives");
+    }
+
+    // 5. Per-category batch coalescing (6 image extensions + 1 archive -> 2 coalesced targets)
+    {
+        std::vector<RegistryMonitor::AssocChangeItem> batch;
+        for (const wchar_t *ext : { L".jpg", L".jpeg", L".png", L".bmp", L".gif", L".webp" }) {
+            batch.push_back({ ext, "image", L"AppXPhotos", L"2345Pic.Image",
+                    std::wstring(L"HKCU\\FileExts\\") + ext + L"\\UserChoice" });
+        }
+        batch.push_back({ L".zip", "archive", L"CompressedFolder", L"HaoZip.zip",
+                L"HKCU\\FileExts\\.zip\\UserChoice" });
+        auto targets = RegistryMonitor::coalesceAssocChanges(batch, L"");
+        expect(targets.size() == 2, "6 image ext changes + 1 archive change coalesced into exactly 2 alerts");
+        expect(targets[0].displayName.find("+3") != std::string::npos
+                        && targets[0].extraMeta.find(L"count=6") != std::wstring::npos,
+                "Coalesced image alert summarizes 6 hijacked extensions into one concise entry");
+        expect(targets[1].extraMeta.find(L"cat=archive") != std::wstring::npos
+                        && targets[1].extraMeta.find(L"count=1") != std::wstring::npos,
+                "Coalesced archive alert preserved separate category cleanly");
+    }
+
+    // 6. DesktopShellHijack 5-vector detection & zero-FP guardrails
+    {
+        // 6a. Wallpaper Policy Lock: standalone triggers, domain-joined benign skips, domain-joined PUP triggers
+        InspectContext standalone;
+        standalone.rules = snap;
+        standalone.target.kind = TargetKind::DesktopShellHijack;
+        standalone.target.displayName = "Wallpaper Policy Lock";
+        standalone.target.commandLine = L"C:\\ProgramData\\ad_bg.jpg";
+        standalone.target.extraLocation = L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System";
+        standalone.target.extraValueName = L"Wallpaper";
+        standalone.target.extraMeta = L"wallpaper_policy_lock;domain=0";
+        auto h1 = det.evaluate(standalone);
+        expect(h1.has_value() && h1->ruleId == "HIJACK.Desktop.WallpaperPolicyLock",
+                "Detected wallpaper policy lock on standalone PC");
+
+        InspectContext domainClean = standalone;
+        domainClean.target.commandLine = L"\\\\corp-dc\\netlogon\\company_brand.jpg";
+        domainClean.target.extraMeta = L"wallpaper_policy_lock;domain=1";
+        expect(!det.evaluate(domainClean).has_value(),
+                "Enterprise domain-joined GPO wallpaper lock produces zero false positives");
+
+        InspectContext domainPup = standalone;
+        domainPup.target.commandLine = L"C:\\Program Files\\QNWallpaper\\ad.jpg";
+        domainPup.target.extraMeta = L"wallpaper_policy_lock;domain=1";
+        auto h2 = det.evaluate(domainPup);
+        expect(h2.has_value() && h2->ruleId == "HIJACK.Desktop.WallpaperPolicyLock",
+                "Known PUP wallpaper path still caught even on domain-joined PC");
+    }
+    {
+        // 6b. Malicious desktop .url vs Steam & GitHub .url
+        InspectContext badUrl;
+        badUrl.rules = snap;
+        badUrl.target.kind = TargetKind::DesktopShellHijack;
+        badUrl.target.displayName = "淘宝-全新版.url";
+        badUrl.target.commandLine = L"http://tao.itemvs.com/index/active/h/desk/html";
+        badUrl.target.extraMeta = L"desktop_url_shortcut";
+        auto hBad = det.evaluate(badUrl);
+        expect(hBad.has_value() && hBad->ruleId == "HIJACK.Desktop.MaliciousUrlShortcut",
+                "Detected fake Taobao promotional desktop .url shortcut (Intel #6)");
+
+        InspectContext steamUrl = badUrl;
+        steamUrl.target.displayName = "Counter-Strike 2.url";
+        steamUrl.target.commandLine = L"steam://rungameid/730";
+        expect(!det.evaluate(steamUrl).has_value(), "Steam game desktop .url produces zero false positives");
+
+        InspectContext githubUrl = badUrl;
+        githubUrl.target.displayName = "ZeroPUP.url";
+        githubUrl.target.commandLine = L"https://github.com/heyang1743/ZeroPUP";
+        expect(!det.evaluate(githubUrl).has_value(), "Normal HTTPS desktop .url produces zero false positives");
+    }
+    {
+        // 6c. Screensaver Ad vs native System32 Microsoft screensaver
+        InspectContext scrAd;
+        scrAd.rules = snap;
+        scrAd.target.kind = TargetKind::DesktopShellHijack;
+        scrAd.target.displayName = "Screensaver (SCRNSAVE.EXE)";
+        scrAd.target.commandLine = L"C:\\Users\\Alice\\AppData\\Local\\kantu365huabao\\365kantuscreen.scr";
+        scrAd.target.filePath = scrAd.target.commandLine;
+        scrAd.target.extraMeta = L"screensaver_ad";
+        auto hScr = det.evaluate(scrAd);
+        expect(hScr.has_value() && hScr->ruleId == "HIJACK.Desktop.ScreensaverAd",
+                "Detected kantu365 lockscreen screensaver ad (Intel #6)");
+
+        InspectContext scrMs;
+        scrMs.rules = snap;
+        scrMs.target.kind = TargetKind::DesktopShellHijack;
+        scrMs.target.commandLine = L"C:\\Windows\\System32\\scrnsave.scr";
+        scrMs.target.filePath = L"C:\\Windows\\System32\\scrnsave.scr";
+        scrMs.target.extraMeta = L"screensaver_ad";
+        scrMs.isMicrosoftSigned = true;
+        scrMs.signatureTrusted = true;
+        expect(!det.evaluate(scrMs).has_value(), "Native System32 screensaver produces zero false positives");
+    }
+    {
+        // 6d. Desktop Context Menu Ad vs trusted developer menu
+        InspectContext ctxAd;
+        ctxAd.rules = snap;
+        ctxAd.target.kind = TargetKind::DesktopShellHijack;
+        ctxAd.target.displayName = "Desktop Menu: 2345PicQuick";
+        ctxAd.target.filePath = L"C:\\Program Files\\2345Soft\\2345Pic\\2345Pic.exe";
+        ctxAd.target.extraMeta = L"desktop_context_menu";
+        ctxAd.signature.isSigned = true;
+        ctxAd.signature.isValid = true;
+        ctxAd.signature.signerName = "Shanghai 2345";
+        ctxAd.signature.allSignerNames = { ctxAd.signature.signerName };
+        auto hCtx = det.evaluate(ctxAd);
+        expect(hCtx.has_value() && hCtx->ruleId == "HIJACK.Desktop.ContextMenuAd",
+                "Detected PUP desktop right-click context menu injection");
+
+        InspectContext ctxCode;
+        ctxCode.rules = snap;
+        ctxCode.target.kind = TargetKind::DesktopShellHijack;
+        ctxCode.target.displayName = "Desktop Menu: VSCode";
+        ctxCode.target.filePath = L"C:\\Program Files\\Microsoft VS Code\\Code.exe";
+        ctxCode.target.extraMeta = L"desktop_context_menu";
+        ctxCode.isMicrosoftSigned = true;
+        ctxCode.signatureTrusted = true;
+        expect(!det.evaluate(ctxCode).has_value(),
+                "Trusted VS Code desktop context menu produces zero false positives");
+    }
+    {
+        // 6e. Fake Desktop NameSpace Icon vs Recycle Bin
+        InspectContext fakeNs;
+        fakeNs.rules = snap;
+        fakeNs.target.kind = TargetKind::DesktopShellHijack;
+        fakeNs.target.displayName = "Desktop Icon: 淘宝购物";
+        fakeNs.target.commandLine = L"\"C:\\Program Files\\Edge\\msedge.exe\" http://tao.itemvs.com/ad";
+        fakeNs.target.extraMeta = L"desktop_namespace;clsid={11223344-5566-7788-99aa-bbccddeeff00}";
+        auto hNs = det.evaluate(fakeNs);
+        expect(hNs.has_value() && hNs->ruleId == "HIJACK.Desktop.FakeNamespaceIcon",
+                "Detected fake undeletable desktop NameSpace promotional icon");
+
+        InspectContext recycleBin = fakeNs;
+        recycleBin.target.displayName = "Desktop Icon: Recycle Bin";
+        recycleBin.target.extraMeta = L"desktop_namespace;clsid={645ff040-5081-101b-9f08-00aa002f954e}";
+        expect(!det.evaluate(recycleBin).has_value(),
+                "Protected Recycle Bin NameSpace CLSID produces zero false positives");
+    }
+
+    // 7. Live sandbox Cleaner rollback & .url quarantine roundtrip
+    {
+        std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / L"zeropup_v117_desktop_test";
+        std::error_code ec;
+        std::filesystem::remove_all(tmpDir, ec);
+        std::filesystem::create_directories(tmpDir, ec);
+
+        QuarantineVault vault;
+        vault.init((tmpDir / L"Quarantine").wstring());
+        Cleaner cleaner(vault);
+
+        // 7a. Sandbox Wallpaper Policy Lock removal
+        const std::wstring sbPolKey = L"Software\\ZeroPUP_V117_CleanupTest";
+        HKEY hPol = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, sbPolKey.c_str(), 0, nullptr, 0,
+                    KEY_SET_VALUE | KEY_READ, nullptr, &hPol, nullptr) == ERROR_SUCCESS) {
+            const std::wstring lockedWp = L"C:\\Temp\\locked_ad.jpg";
+            RegSetValueExW(hPol, L"Wallpaper", 0, REG_SZ,
+                    reinterpret_cast<const BYTE *>(lockedWp.c_str()),
+                    static_cast<DWORD>((lockedWp.size() + 1) * sizeof(wchar_t)));
+            RegCloseKey(hPol);
+
+            DetectionHit polHit;
+            polHit.id = "v117-pol-1";
+            polHit.targetKind = TargetKind::DesktopShellHijack;
+            polHit.ruleId = "HIJACK.Desktop.WallpaperPolicyLock";
+            polHit.displayName = "Wallpaper Policy Lock";
+            polHit.location = L"HKCU\\" + sbPolKey;
+            polHit.valueName = L"Wallpaper";
+            polHit.relatedService = L"wallpaper_policy_lock;domain=0";
+
+            auto res = cleaner.rollbackHijack(polHit);
+            expect(res.success, "Cleaner rolled back sandbox Wallpaper Policy Lock cleanly");
+
+            HKEY hCheck = nullptr;
+            bool valueStillPresent = false;
+            if (RegOpenKeyExW(HKEY_CURRENT_USER, sbPolKey.c_str(), 0, KEY_READ, &hCheck) == ERROR_SUCCESS) {
+                DWORD cb = 0;
+                valueStillPresent = (RegQueryValueExW(hCheck, L"Wallpaper", nullptr, nullptr, nullptr, &cb)
+                        == ERROR_SUCCESS);
+                RegCloseKey(hCheck);
+            }
+            expect(!valueStillPresent, "Wallpaper lock registry value deleted after rollback");
+        }
+
+        // 7b. Sandbox Fake NameSpace key deletion
+        const std::wstring sbNsSub = sbPolKey + L"\\{11223344-5566-7788-99aa-bbccddeeff00}";
+        HKEY hNs = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, sbNsSub.c_str(), 0, nullptr, 0,
+                    KEY_SET_VALUE, nullptr, &hNs, nullptr) == ERROR_SUCCESS) {
+            RegCloseKey(hNs);
+            DetectionHit nsHit;
+            nsHit.id = "v117-ns-1";
+            nsHit.targetKind = TargetKind::DesktopShellHijack;
+            nsHit.ruleId = "HIJACK.Desktop.FakeNamespaceIcon";
+            nsHit.displayName = "Fake Desktop Icon";
+            nsHit.location = L"HKCU\\" + sbNsSub;
+            nsHit.relatedService = L"desktop_namespace;clsid={11223344-5566-7788-99aa-bbccddeeff00}";
+
+            auto res = cleaner.remediate(nsHit);
+            expect(res.success, "Cleaner removed sandbox fake desktop NameSpace key");
+            HKEY hVerify = nullptr;
+            bool keyExists = (RegOpenKeyExW(HKEY_CURRENT_USER, sbNsSub.c_str(), 0, KEY_READ, &hVerify)
+                    == ERROR_SUCCESS);
+            if (hVerify) RegCloseKey(hVerify);
+            expect(!keyExists, "Fake desktop NameSpace subkey confirmed deleted");
+        }
+        RegDeleteTreeW(HKEY_CURRENT_USER, sbPolKey.c_str());
+
+        // 7c. Malicious .url shortcut quarantine & reversible restore
+        const std::filesystem::path badUrlPath = tmpDir / L"fake_taobao.url";
+        {
+            std::ofstream out(badUrlPath, std::ios::binary);
+            out << "[InternetShortcut]\r\nURL=http://tao.itemvs.com/index/active/h/desk/html\r\n";
+        }
+        auto diskParsed = inspectUrlShortcut(badUrlPath.wstring());
+        expect(diskParsed.valid && diskParsed.url == L"http://tao.itemvs.com/index/active/h/desk/html",
+                "inspectUrlShortcut read real .url file from disk cleanly");
+
+        DetectionHit urlHit;
+        urlHit.id = "v117-url-1";
+        urlHit.targetKind = TargetKind::DesktopShellHijack;
+        urlHit.ruleId = "HIJACK.Desktop.MaliciousUrlShortcut";
+        urlHit.displayName = "fake_taobao.url";
+        urlHit.filePath = badUrlPath.wstring();
+        urlHit.location = badUrlPath.wstring();
+        urlHit.relatedService = L"desktop_url_shortcut";
+
+        auto urlRes = cleaner.remediate(urlHit);
+        expect(urlRes.success && !urlRes.quarantineId.empty() && !std::filesystem::exists(badUrlPath, ec),
+                "Cleaner quarantined malicious desktop .url shortcut into .zpq vault");
+
+        std::string restErr;
+        expect(vault.restore(urlRes.quarantineId, restErr) && std::filesystem::exists(badUrlPath, ec),
+                "Quarantined .url shortcut restored cleanly from vault");
+
+        std::filesystem::remove_all(tmpDir, ec);
+    }
+}
+
 } // namespace
 
 int main()
@@ -1579,6 +1990,7 @@ int main()
     testV115ZeroTrustTamperAuthAndPipeIdentity();
     testV116Tier2FilterUnloadAndRebootReconciliation();
     testV1161PplhostAndCredentialGuard();
+    testV117DefaultAppsAndDesktopShell();
 
     if (g_failures == 0) {
         std::cout << "\nALL ZEROPUP TESTS PASSED!\n";

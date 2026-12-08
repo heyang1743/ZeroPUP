@@ -6,6 +6,7 @@
 #include "common/self_defense.h"
 #include "common/sha256.h"
 #include "core/engines/engine_registry.h"
+#include "core/inspect/assoc_resolver.h"
 #include "core/remediation/allowlist.h"
 #include "core/remediation/cleaner.h"
 #include "core/remediation/pending_reboot_tracker.h"
@@ -40,7 +41,7 @@ namespace zeropup {
 
 namespace {
 
-constexpr const char *kAppVersion = "1.1.6.1";
+constexpr const char *kAppVersion = "1.1.7";
 
 std::unordered_set<std::wstring> queryLoadedKernelDriverPathsLower()
 {
@@ -549,12 +550,17 @@ private:
         if (auto hit = m_engines.inspectTarget(target)) {
             recordGuardAlert("registry_monitor", *hit);
             if (hit->ruleId.starts_with("HIJACK.Baseline.") || hit->ruleId.starts_with("BYOVD.")
-                    || hit->ruleId.starts_with("HIJACK.Amsi.")) {
+                    || hit->ruleId.starts_with("HIJACK.Amsi.")
+                    || hit->ruleId.starts_with("HIJACK.Desktop.")
+                    || hit->ruleId.starts_with("HIJACK.UserChoice.")) {
                 TamperEvent ev;
                 ev.id = "tmp-" + std::to_string(GetTickCount64()) + "-"
                         + std::to_string(m_tamperSeq.fetch_add(1));
                 ev.timestamp = currentTimestamp();
-                ev.kind = hit->ruleId.starts_with("HIJACK.Amsi.") ? "amsi_tamper" : "registry_driver_hijack";
+                ev.kind = hit->ruleId.starts_with("HIJACK.Amsi.") ? "amsi_tamper"
+                        : hit->ruleId.starts_with("HIJACK.Desktop.") ? "desktop_shell_hijack"
+                        : hit->ruleId.starts_with("HIJACK.UserChoice.") ? "default_app_hijack"
+                        : "registry_driver_hijack";
                 ev.target = hit->displayName;
                 ev.details = hit->evidence;
                 recordTamperEvent(std::move(ev));
@@ -574,6 +580,18 @@ private:
             target.extraLocation = p.stem().wstring();
             target.extraValueName = L"ImagePath";
             target.serviceType = 1;
+        } else if (ext == L".url") {
+            UrlShortcutInfo urlInfo = inspectUrlShortcut(filePath);
+            if (!urlInfo.valid) {
+                return;
+            }
+            target.kind = TargetKind::DesktopShellHijack;
+            target.displayName = wideToUtf8(p.filename().wstring());
+            target.filePath = filePath;
+            target.commandLine = urlInfo.url;
+            target.extraLocation = filePath;
+            target.extraValueName = urlInfo.iconFile;
+            target.extraMeta = L"desktop_url_shortcut";
         } else {
             target.kind = (ext == L".lnk") ? TargetKind::ShortcutHijack : TargetKind::File;
             target.displayName = wideToUtf8(p.filename().wstring());

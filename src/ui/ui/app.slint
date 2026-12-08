@@ -58,7 +58,7 @@ export component AppWindow inherits Window {
     in-out property <bool> is-maximized: false;
     in-out property <int> active-page: 0;
     in-out property <bool> sidebar-collapsed: false;
-    in property <string> app-version: "1.1.6.1";
+    in property <string> app-version: "1.1.7";
     in property <bool> connected: false;
     in property <bool> service-installed: false;
     in property <bool> service-running: false;
@@ -128,6 +128,7 @@ export component AppWindow inherits Window {
     in property <string> alert-evidence: "";
     in property <string> alert-sha256: "";
     in property <string> alert-source: "";
+    in property <bool> alert-is-user-choice: false;
 
     // Modal: Confirm Dialog
     in-out property <bool> show-confirm: false;
@@ -810,6 +811,7 @@ export component AppWindow inherits Window {
         evidence: root.alert-evidence;
         sha256: root.alert-sha256;
         source: root.alert-source;
+        is-user-choice: root.alert-is-user-choice;
 
         resolve-alert(id, act) => {
             root.show-alert-dialog = false;

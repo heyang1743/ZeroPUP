@@ -22,6 +22,7 @@ enum class TargetKind {
     ComHijack,
     UserChoiceHijack,
     AmsiTamper,
+    DesktopShellHijack,
 };
 
 inline std::string targetKindToString(TargetKind k)
@@ -42,6 +43,7 @@ inline std::string targetKindToString(TargetKind k)
     case TargetKind::ComHijack:         return "com_hijack";
     case TargetKind::UserChoiceHijack:  return "user_choice_hijack";
     case TargetKind::AmsiTamper:        return "amsi_tamper";
+    case TargetKind::DesktopShellHijack:return "desktop_shell_hijack";
     }
     return "file";
 }

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(ZeroPUP VERSION 1.1.6.1 LANGUAGES CXX)
+project(ZeroPUP VERSION 1.1.7 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -44,6 +44,8 @@ add_library(zeropup_core STATIC
     src/core/inspect/pe_metadata.cpp
     src/core/inspect/lnk_parser.h
     src/core/inspect/lnk_parser.cpp
+    src/core/inspect/assoc_resolver.h
+    src/core/inspect/assoc_resolver.cpp
     src/core/rules/rule_store.h
     src/core/rules/rule_store.cpp
     src/core/engines/detector.h
@@ -90,6 +92,7 @@ target_link_libraries(zeropup_core PUBLIC
     psapi
     advapi32
     fltlib
+    netapi32
 )
 
 # 3. Native Slint C++20 lightweight desktop UI (ZeroPUPUI.exe)

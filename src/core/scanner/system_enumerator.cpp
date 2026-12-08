@@ -1,5 +1,6 @@
 #include "core/scanner/system_enumerator.h"
 #include "common/paths.h"
+#include "core/inspect/assoc_resolver.h"
 
 #include <windows.h>
 #include <comdef.h>
@@ -651,39 +652,290 @@ void enumComHijacksForSid(HKEY root, const std::wstring &rootLabel, const std::w
 void enumUserChoiceForSid(HKEY root, const std::wstring &rootLabel, const std::wstring &prefix,
         std::vector<ScanTarget> &out)
 {
-    struct AssocSpec {
-        const wchar_t *label;
-        const wchar_t *relSubKey;
-    };
-    static constexpr AssocSpec kWatchedAssocs[] = {
-        { L"http",  L"Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\http\\UserChoice" },
-        { L"https", L"Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https\\UserChoice" },
-        { L".html", L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.html\\UserChoice" },
-        { L".pdf",  L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.pdf\\UserChoice" },
-        { L".zip",  L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.zip\\UserChoice" },
-        { L".rar",  L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.rar\\UserChoice" },
-        { L".7z",   L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.7z\\UserChoice" },
-        { L".jpg",  L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.jpg\\UserChoice" },
-    };
-
-    for (const auto &spec : kWatchedAssocs) {
-        std::wstring fullSub = prefix.empty() ? std::wstring(spec.relSubKey) : (prefix + L"\\" + spec.relSubKey);
+    for (const auto &spec : watchedDefaultAppAssociations()) {
+        std::wstring relSub = spec.isUrlProtocol
+                ? (std::wstring(L"Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\")
+                          + spec.label + L"\\UserChoice")
+                : (std::wstring(L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\")
+                          + spec.label + L"\\UserChoice");
+        std::wstring fullSub = prefix.empty() ? relSub : (prefix + L"\\" + relSub);
         HKEY hKey = nullptr;
         if (RegOpenKeyExW(root, fullSub.c_str(), 0, KEY_READ, &hKey) != ERROR_SUCCESS) {
             continue;
         }
         std::wstring progId;
         if (readRegStringValue(hKey, L"ProgId", progId) && !progId.empty()) {
+            const ProgIdResolution resolved = resolveProgIdForSid(prefix, progId);
             ScanTarget t;
             t.kind = TargetKind::UserChoiceHijack;
-            t.displayName = "UserChoice (" + wideToUtf8(spec.label) + ")";
+            t.displayName = "UserChoice (" + wideToUtf8(spec.label) + " / "
+                    + assocCategoryDisplayName(wideToUtf8(spec.category)) + ")";
             t.commandLine = progId;
+            t.filePath = resolved.executablePath;
             t.extraLocation = rootLabel + L"\\" + fullSub;
             t.extraValueName = L"ProgId";
-            t.extraMeta = spec.label;
+            t.extraMeta = std::wstring(L"assoc=") + spec.label + L";cat=" + spec.category
+                    + (resolved.isUwpApp ? L";uwp=1" : L";uwp=0");
             out.push_back(std::move(t));
         }
         RegCloseKey(hKey);
+    }
+}
+
+void enumDesktopContextMenuRoot(HKEY root, const std::wstring &rootLabel, const std::wstring &classesSub,
+        const std::wstring &sid, std::vector<ScanTarget> &out)
+{
+    // 1. Directory\Background\shell\<verb>\command
+    const std::wstring shellBase = classesSub + L"\\Directory\\Background\\shell";
+    HKEY hShell = nullptr;
+    if (RegOpenKeyExW(root, shellBase.c_str(), 0, KEY_READ, &hShell) == ERROR_SUCCESS) {
+        DWORD idx = 0;
+        wchar_t verbBuf[256];
+        while (true) {
+            DWORD len = 256;
+            if (RegEnumKeyExW(hShell, idx++, verbBuf, &len, nullptr, nullptr, nullptr, nullptr)
+                    != ERROR_SUCCESS) {
+                break;
+            }
+            std::wstring verb(verbBuf, len);
+            std::wstring cmdSub = verb + L"\\command";
+            HKEY hCmd = nullptr;
+            if (RegOpenKeyExW(hShell, cmdSub.c_str(), 0, KEY_READ, &hCmd) == ERROR_SUCCESS) {
+                std::wstring rawCmd;
+                if (readRegStringValue(hCmd, L"", rawCmd) && !rawCmd.empty()) {
+                    ScanTarget t;
+                    t.kind = TargetKind::DesktopShellHijack;
+                    t.displayName = "Desktop Menu: " + wideToUtf8(verb);
+                    t.commandLine = rawCmd;
+                    t.filePath = normalizeNtDevicePath(extractExecutableFromCommandLine(rawCmd));
+                    t.extraLocation = rootLabel + L"\\" + shellBase + L"\\" + verb;
+                    t.extraValueName = L"";
+                    t.extraMeta = L"desktop_context_menu";
+                    out.push_back(std::move(t));
+                }
+                RegCloseKey(hCmd);
+            }
+        }
+        RegCloseKey(hShell);
+    }
+
+    // 2. Directory\Background\shellex\ContextMenuHandlers\<handler>
+    const std::wstring shellexBase = classesSub + L"\\Directory\\Background\\shellex\\ContextMenuHandlers";
+    HKEY hShellex = nullptr;
+    if (RegOpenKeyExW(root, shellexBase.c_str(), 0, KEY_READ, &hShellex) == ERROR_SUCCESS) {
+        DWORD idx = 0;
+        wchar_t nameBuf[256];
+        while (true) {
+            DWORD len = 256;
+            if (RegEnumKeyExW(hShellex, idx++, nameBuf, &len, nullptr, nullptr, nullptr, nullptr)
+                    != ERROR_SUCCESS) {
+                break;
+            }
+            std::wstring handlerName(nameBuf, len);
+            std::wstring clsid;
+            if (handlerName.size() >= 10 && handlerName.front() == L'{') {
+                clsid = handlerName;
+            } else {
+                HKEY hSub = nullptr;
+                if (RegOpenKeyExW(hShellex, handlerName.c_str(), 0, KEY_READ, &hSub) == ERROR_SUCCESS) {
+                    readRegStringValue(hSub, L"", clsid);
+                    RegCloseKey(hSub);
+                }
+            }
+            if (clsid.size() >= 10 && clsid.front() == L'{') {
+                std::wstring rawCmd;
+                std::wstring dllPath = resolveClsidBackingPath(sid, clsid, &rawCmd);
+                if (!dllPath.empty()) {
+                    ScanTarget t;
+                    t.kind = TargetKind::DesktopShellHijack;
+                    t.displayName = "Desktop ShellEx: " + wideToUtf8(handlerName);
+                    t.commandLine = rawCmd.empty() ? clsid : rawCmd;
+                    t.filePath = dllPath;
+                    t.extraLocation = rootLabel + L"\\" + shellexBase + L"\\" + handlerName;
+                    t.extraValueName = L"";
+                    t.extraMeta = L"desktop_context_menu;clsid=" + clsid;
+                    out.push_back(std::move(t));
+                }
+            }
+        }
+        RegCloseKey(hShellex);
+    }
+}
+
+void enumDesktopNamespaceKey(HKEY root, const std::wstring &rootLabel, const std::wstring &nsSub,
+        const std::wstring &sid, std::vector<ScanTarget> &out)
+{
+    HKEY hNs = nullptr;
+    if (RegOpenKeyExW(root, nsSub.c_str(), 0, KEY_READ, &hNs) != ERROR_SUCCESS) {
+        return;
+    }
+    DWORD idx = 0;
+    wchar_t keyBuf[128];
+    while (true) {
+        DWORD len = 128;
+        if (RegEnumKeyExW(hNs, idx++, keyBuf, &len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) {
+            break;
+        }
+        std::wstring clsid(keyBuf, len);
+        if (clsid.size() < 10 || clsid.front() != L'{') continue;
+
+        std::wstring label;
+        HKEY hItem = nullptr;
+        if (RegOpenKeyExW(hNs, clsid.c_str(), 0, KEY_READ, &hItem) == ERROR_SUCCESS) {
+            readRegStringValue(hItem, L"", label);
+            RegCloseKey(hItem);
+        }
+
+        std::wstring rawCmd;
+        std::wstring backingPath = resolveClsidBackingPath(sid, clsid, &rawCmd);
+
+        ScanTarget t;
+        t.kind = TargetKind::DesktopShellHijack;
+        t.displayName = label.empty() ? ("Desktop Icon " + wideToUtf8(clsid))
+                                      : ("Desktop Icon: " + wideToUtf8(label));
+        t.commandLine = rawCmd.empty() ? label : rawCmd;
+        t.filePath = backingPath;
+        t.extraLocation = rootLabel + L"\\" + nsSub + L"\\" + clsid;
+        t.extraValueName = L"";
+        t.extraMeta = L"desktop_namespace;clsid=" + clsid;
+        out.push_back(std::move(t));
+    }
+    RegCloseKey(hNs);
+}
+
+void enumDesktopPoliciesForRoot(HKEY root, const std::wstring &rootLabel, const std::wstring &prefix,
+        bool domainJoined, std::vector<ScanTarget> &out)
+{
+    const std::wstring domTag = domainJoined ? L"wallpaper_policy_lock;domain=1" : L"wallpaper_policy_lock;domain=0";
+
+    // 1. Policies\System (Wallpaper / NoDispBackgroundPage)
+    std::wstring polSysSub = prefix.empty()
+            ? std::wstring(L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System")
+            : (prefix + L"\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System");
+    HKEY hPolSys = nullptr;
+    if (RegOpenKeyExW(root, polSysSub.c_str(), 0, KEY_READ, &hPolSys) == ERROR_SUCCESS) {
+        std::wstring wpVal;
+        if (readRegStringValue(hPolSys, L"Wallpaper", wpVal) && !wpVal.empty()) {
+            ScanTarget t;
+            t.kind = TargetKind::DesktopShellHijack;
+            t.displayName = "Wallpaper Policy Lock";
+            t.commandLine = wpVal;
+            t.extraLocation = rootLabel + L"\\" + polSysSub;
+            t.extraValueName = L"Wallpaper";
+            t.extraMeta = domTag;
+            out.push_back(std::move(t));
+        }
+        DWORD type = 0, dwVal = 0, cb = sizeof(dwVal);
+        if (RegQueryValueExW(hPolSys, L"NoDispBackgroundPage", nullptr, &type,
+                    reinterpret_cast<LPBYTE>(&dwVal), &cb) == ERROR_SUCCESS
+                && type == REG_DWORD && dwVal != 0) {
+            ScanTarget t;
+            t.kind = TargetKind::DesktopShellHijack;
+            t.displayName = "Wallpaper Settings Disabled (NoDispBackgroundPage)";
+            t.commandLine = std::to_wstring(dwVal);
+            t.extraLocation = rootLabel + L"\\" + polSysSub;
+            t.extraValueName = L"NoDispBackgroundPage";
+            t.extraMeta = domTag;
+            out.push_back(std::move(t));
+        }
+        RegCloseKey(hPolSys);
+    }
+
+    // 2. Policies\ActiveDesktop (NoChangingWallPaper)
+    std::wstring polAdSub = prefix.empty()
+            ? std::wstring(L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\ActiveDesktop")
+            : (prefix + L"\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\ActiveDesktop");
+    HKEY hPolAd = nullptr;
+    if (RegOpenKeyExW(root, polAdSub.c_str(), 0, KEY_READ, &hPolAd) == ERROR_SUCCESS) {
+        DWORD type = 0, dwVal = 0, cb = sizeof(dwVal);
+        if (RegQueryValueExW(hPolAd, L"NoChangingWallPaper", nullptr, &type,
+                    reinterpret_cast<LPBYTE>(&dwVal), &cb) == ERROR_SUCCESS
+                && type == REG_DWORD && dwVal != 0) {
+            ScanTarget t;
+            t.kind = TargetKind::DesktopShellHijack;
+            t.displayName = "Wallpaper Change Locked (NoChangingWallPaper)";
+            t.commandLine = std::to_wstring(dwVal);
+            t.extraLocation = rootLabel + L"\\" + polAdSub;
+            t.extraValueName = L"NoChangingWallPaper";
+            t.extraMeta = domTag;
+            out.push_back(std::move(t));
+        }
+        RegCloseKey(hPolAd);
+    }
+}
+
+void enumDesktopShellHijacks(std::vector<ScanTarget> &out)
+{
+    const bool domainJoined = isDomainJoinedMachine();
+
+    // Machine-wide desktop policies, context menus & NameSpace icons
+    enumDesktopPoliciesForRoot(HKEY_LOCAL_MACHINE, L"HKLM", L"", domainJoined, out);
+    enumDesktopContextMenuRoot(HKEY_LOCAL_MACHINE, L"HKLM", L"SOFTWARE\\Classes", L"", out);
+    enumDesktopNamespaceKey(HKEY_LOCAL_MACHINE, L"HKLM",
+            L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Desktop\\NameSpace", L"", out);
+
+    auto auditUserDesktop = [&](HKEY root, const std::wstring &rootLabel, const std::wstring &sid) {
+        enumDesktopPoliciesForRoot(root, rootLabel, sid, domainJoined, out);
+
+        // Control Panel\Desktop (SCRNSAVE.EXE & Wallpaper)
+        std::wstring cpDeskSub = sid.empty()
+                ? std::wstring(L"Control Panel\\Desktop")
+                : (sid + L"\\Control Panel\\Desktop");
+        HKEY hDesk = nullptr;
+        if (RegOpenKeyExW(root, cpDeskSub.c_str(), 0, KEY_READ, &hDesk) == ERROR_SUCCESS) {
+            std::wstring scrVal;
+            if (readRegStringValue(hDesk, L"SCRNSAVE.EXE", scrVal) && !scrVal.empty()) {
+                ScanTarget t;
+                t.kind = TargetKind::DesktopShellHijack;
+                t.displayName = "Screensaver (SCRNSAVE.EXE)";
+                t.commandLine = scrVal;
+                t.filePath = normalizeNtDevicePath(extractExecutableFromCommandLine(scrVal));
+                t.extraLocation = rootLabel + L"\\" + cpDeskSub;
+                t.extraValueName = L"SCRNSAVE.EXE";
+                t.extraMeta = L"screensaver_ad";
+                out.push_back(std::move(t));
+            }
+            std::wstring wpVal;
+            if (readRegStringValue(hDesk, L"Wallpaper", wpVal) && !wpVal.empty()) {
+                ScanTarget t;
+                t.kind = TargetKind::DesktopShellHijack;
+                t.displayName = "Desktop Wallpaper";
+                t.commandLine = wpVal;
+                t.extraLocation = rootLabel + L"\\" + cpDeskSub;
+                t.extraValueName = L"Wallpaper";
+                t.extraMeta = L"wallpaper_path";
+                out.push_back(std::move(t));
+            }
+            RegCloseKey(hDesk);
+        }
+
+        // Per-user Desktop NameSpace & DesktopBackground\shell
+        std::wstring userNsSub = sid.empty()
+                ? std::wstring(L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Desktop\\NameSpace")
+                : (sid + L"\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Desktop\\NameSpace");
+        enumDesktopNamespaceKey(root, rootLabel, userNsSub, sid, out);
+
+        std::wstring userClassesSub = sid.empty() ? std::wstring(L"Software\\Classes") : (sid + L"_Classes");
+        enumDesktopContextMenuRoot(root, rootLabel, userClassesSub, sid, out);
+    };
+
+    DWORD idx = 0;
+    wchar_t sidBuf[256];
+    bool foundAny = false;
+    while (true) {
+        DWORD sidLen = 256;
+        if (RegEnumKeyExW(HKEY_USERS, idx++, sidBuf, &sidLen, nullptr, nullptr, nullptr, nullptr)
+                != ERROR_SUCCESS) {
+            break;
+        }
+        std::wstring sid(sidBuf, sidLen);
+        std::wstring low = toLowerWide(sid);
+        if (!low.starts_with(L"s-1-5-21-") || low.ends_with(L"_classes")) continue;
+        foundAny = true;
+        auditUserDesktop(HKEY_USERS, L"HKU", sid);
+    }
+    if (!foundAny) {
+        auditUserDesktop(HKEY_CURRENT_USER, L"HKCU", L"");
     }
 }
 
@@ -852,7 +1104,8 @@ void enumComHijacks(std::vector<ScanTarget> &out)
     }
 }
 
-void enumShortcutsInDir(const std::wstring &dirPath, int maxDepth, std::vector<ScanTarget> &out)
+void enumShortcutsInDir(const std::wstring &dirPath, int maxDepth, std::vector<ScanTarget> &out,
+        bool includeUrlShortcuts = false)
 {
     std::error_code ec;
     if (!std::filesystem::exists(dirPath, ec)) return;
@@ -877,6 +1130,19 @@ void enumShortcutsInDir(const std::wstring &dirPath, int maxDepth, std::vector<S
             t.filePath = it->path().wstring();
             t.extraLocation = t.filePath;
             out.push_back(std::move(t));
+        } else if (includeUrlShortcuts && ext == L".url") {
+            UrlShortcutInfo urlInfo = inspectUrlShortcut(it->path().wstring());
+            if (urlInfo.valid) {
+                ScanTarget t;
+                t.kind = TargetKind::DesktopShellHijack;
+                t.displayName = wideToUtf8(it->path().filename().wstring());
+                t.filePath = it->path().wstring();
+                t.commandLine = urlInfo.url;
+                t.extraLocation = t.filePath;
+                t.extraValueName = urlInfo.iconFile;
+                t.extraMeta = L"desktop_url_shortcut";
+                out.push_back(std::move(t));
+            }
         }
     }
 }
@@ -920,23 +1186,23 @@ void enumShortcuts(std::vector<ScanTarget> &out)
 {
     // 1. All active interactive users' profile shortcuts (Session-0 safe via WTSQueryUserToken)
     for (const auto &u : enumerateActiveUserFolders()) {
-        if (!u.desktop.empty()) enumShortcutsInDir(u.desktop, 1, out);
-        if (!u.startup.empty()) enumShortcutsInDir(u.startup, 1, out);
-        if (!u.startMenuPrograms.empty()) enumShortcutsInDir(u.startMenuPrograms, 2, out);
-        if (!u.taskbarPinned.empty()) enumShortcutsInDir(u.taskbarPinned, 1, out);
+        if (!u.desktop.empty()) enumShortcutsInDir(u.desktop, 1, out, true);
+        if (!u.startup.empty()) enumShortcutsInDir(u.startup, 1, out, false);
+        if (!u.startMenuPrograms.empty()) enumShortcutsInDir(u.startMenuPrograms, 2, out, false);
+        if (!u.taskbarPinned.empty()) enumShortcutsInDir(u.taskbarPinned, 1, out, false);
     }
 
     // 2. Machine-wide public shortcuts
-    auto scanKnown = [&](REFKNOWNFOLDERID id, int depth) {
+    auto scanKnown = [&](REFKNOWNFOLDERID id, int depth, bool includeUrl) {
         PWSTR p = nullptr;
         if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &p)) && p) {
             std::wstring path(p);
             CoTaskMemFree(p);
-            enumShortcutsInDir(path, depth, out);
+            enumShortcutsInDir(path, depth, out, includeUrl);
         }
     };
-    scanKnown(FOLDERID_PublicDesktop, 1);
-    scanKnown(FOLDERID_CommonStartup, 1);
+    scanKnown(FOLDERID_PublicDesktop, 1, true);
+    scanKnown(FOLDERID_CommonStartup, 1, false);
 }
 
 void enumRunningProcesses(std::vector<ScanTarget> &out)
@@ -975,8 +1241,8 @@ void enumRunningProcesses(std::vector<ScanTarget> &out)
 bool isScannableExtension(const std::wstring &extLower)
 {
     return extLower == L".exe" || extLower == L".dll" || extLower == L".msi"
-            || extLower == L".lnk" || extLower == L".bat" || extLower == L".cmd"
-            || extLower == L".ps1" || extLower == L".scr";
+            || extLower == L".lnk" || extLower == L".url" || extLower == L".bat"
+            || extLower == L".cmd" || extLower == L".ps1" || extLower == L".scr";
 }
 
 } // namespace
@@ -1191,6 +1457,7 @@ std::vector<ScanTarget> enumerateQuickPupTargets()
     enumDeepRegistryHijacks(targets);
     enumComHijacks(targets);
     enumUserChoiceHijacks(targets);
+    enumDesktopShellHijacks(targets);
     enumAmsiRegistryAudit(targets);
     enumShortcuts(targets);
     enumRunningProcesses(targets);
@@ -1208,6 +1475,21 @@ std::vector<ScanTarget> enumerateDirectoryTargets(const std::wstring &dirPath)
     }
     if (std::filesystem::is_regular_file(root, ec)) {
         std::wstring ext = toLowerWide(root.extension().wstring());
+        if (ext == L".url") {
+            UrlShortcutInfo urlInfo = inspectUrlShortcut(root.wstring());
+            if (urlInfo.valid) {
+                ScanTarget t;
+                t.kind = TargetKind::DesktopShellHijack;
+                t.displayName = wideToUtf8(root.filename().wstring());
+                t.filePath = root.wstring();
+                t.commandLine = urlInfo.url;
+                t.extraLocation = t.filePath;
+                t.extraValueName = urlInfo.iconFile;
+                t.extraMeta = L"desktop_url_shortcut";
+                out.push_back(std::move(t));
+            }
+            return out;
+        }
         ScanTarget t;
         t.kind = (ext == L".lnk") ? TargetKind::ShortcutHijack : TargetKind::File;
         t.displayName = wideToUtf8(root.filename().wstring());
@@ -1228,6 +1510,21 @@ std::vector<ScanTarget> enumerateDirectoryTargets(const std::wstring &dirPath)
         std::wstring ext = toLowerWide(it->path().extension().wstring());
         if (!isScannableExtension(ext)) continue;
 
+        if (ext == L".url") {
+            UrlShortcutInfo urlInfo = inspectUrlShortcut(it->path().wstring());
+            if (urlInfo.valid) {
+                ScanTarget t;
+                t.kind = TargetKind::DesktopShellHijack;
+                t.displayName = wideToUtf8(it->path().filename().wstring());
+                t.filePath = it->path().wstring();
+                t.commandLine = urlInfo.url;
+                t.extraLocation = t.filePath;
+                t.extraValueName = urlInfo.iconFile;
+                t.extraMeta = L"desktop_url_shortcut";
+                out.push_back(std::move(t));
+            }
+            continue;
+        }
         ScanTarget t;
         t.kind = (ext == L".lnk") ? TargetKind::ShortcutHijack : TargetKind::File;
         t.displayName = wideToUtf8(it->path().filename().wstring());

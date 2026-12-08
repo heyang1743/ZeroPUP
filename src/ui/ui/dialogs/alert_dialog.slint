@@ -11,8 +11,9 @@ export component AlertDialog inherits Rectangle {
     in property <string> evidence: "";
     in property <string> sha256: "";
     in property <string> source: "";
+    in property <bool> is-user-choice: false;
 
-    callback resolve-alert(string, string); // (alert_id, "quarantine" | "allowlist" | "allow_once")
+    callback resolve-alert(string, string); // (alert_id, "quarantine" | "rollback" | "open_default_apps" | "allowlist" | "allow_once")
     callback copy-text(string);
     callback dismiss();
 
@@ -155,12 +156,17 @@ export component AlertDialog inherits Rectangle {
                     success: true;
                     clicked => { root.resolve-alert(root.alert-id, "allowlist"); }
                 }
-                if root.source == "registry_monitor" : SoftButton {
+                if root.is-user-choice : SoftButton {
+                    text: I18n.zh ? "打开默认应用设置" : "Open Default Apps";
+                    danger: true;
+                    clicked => { root.resolve-alert(root.alert-id, "open_default_apps"); }
+                }
+                if !root.is-user-choice && root.source == "registry_monitor" : SoftButton {
                     text: I18n.zh ? "一键回滚并修复" : "Rollback & Repair";
                     danger: true;
                     clicked => { root.resolve-alert(root.alert-id, "rollback"); }
                 }
-                if root.source != "registry_monitor" : SoftButton {
+                if !root.is-user-choice && root.source != "registry_monitor" : SoftButton {
                     text: I18n.alert-quarantine;
                     danger: true;
                     clicked => { root.resolve-alert(root.alert-id, "quarantine"); }

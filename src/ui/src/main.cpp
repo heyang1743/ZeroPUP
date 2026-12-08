@@ -524,7 +524,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int)
                 const bool selfDef = res.get("self_defense_enabled").asBool(true);
                 SelfDefense::setProcessProtected(selfDef);
                 w->set_connected(true);
-                w->set_app_version(slint::SharedString(res.get("version").asString("1.1.6.1")));
+                w->set_app_version(slint::SharedString(res.get("version").asString("1.1.7")));
                 const int ring0Count = res.get("ring0_resistance_count").asInt(0);
                 const std::string recSummary = res.get("last_reboot_reconcile_summary").asString();
                 if (!recSummary.empty() && *shownReconcileSummary != recSummary) {
@@ -611,6 +611,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int)
                     w->set_alert_signer_name(slint::SharedString(hit.get("signer_name").asString()));
                     w->set_alert_evidence(slint::SharedString(hit.get("evidence").asString()));
                     w->set_alert_sha256(slint::SharedString(hit.get("sha256").asString()));
+                    const std::string tk = hit.get("target_kind").asString();
+                    const std::string rid = hit.get("rule_id").asString();
+                    w->set_alert_is_user_choice(tk == "user_choice_hijack" || rid.starts_with("HIJACK.UserChoice."));
                     w->set_show_alert_dialog(true);
                     TrayHost::setFramelessLayoutMetrics(w->get_sidebar_collapsed() ? 64 : 228, true);
                 }
@@ -1342,6 +1345,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int)
                                  refreshEvents, refreshQuarantineAndAllowlist, refreshStatus,
                                  showToast](slint::SharedString id, slint::SharedString action) {
         std::string sid(id), sact(action);
+        if (sact == "open_default_apps") {
+            ShellExecuteW(nullptr, L"open", L"ms-settings:defaultapps", nullptr, nullptr, SW_SHOW);
+            sact = "allow_once";
+        }
         auto exec = [uiWeak, rpc, refreshEvents, refreshQuarantineAndAllowlist, refreshStatus,
                             showToast, sid, sact](const std::string &ticket) {
             std::thread([=]() {

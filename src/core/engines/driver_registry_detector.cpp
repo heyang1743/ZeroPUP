@@ -29,6 +29,26 @@ bool containsAnyLower(const std::string &haystackLower, const std::vector<std::s
     return false;
 }
 
+// Transient/temp drop directories for user-mode default-app / desktop shell unsigned-binary checks.
+// Intentionally excludes normal per-user install roots like %LocalAppData%\Chromium or %LocalAppData%\Programs!
+bool isTransientDropPathLower(const std::string &pathLower)
+{
+    static constexpr const char *kTransient[] = {
+        "\\temp\\",
+        "\\tmp\\",
+        "\\$pluginsdir\\",
+        "\\users\\public\\",
+        "\\inetcache\\",
+        "\\temporary internet files\\"
+    };
+    for (const char *frag : kTransient) {
+        if (pathLower.find(frag) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::string trimAscii(std::string s)
 {
     while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '"')) s.erase(s.begin());
@@ -126,7 +146,7 @@ std::optional<DetectionHit> DriverAndRegistryDetector::evaluate(const InspectCon
             || kind == TargetKind::ClassFilterHijack);
     const bool isDeepReg = (kind == TargetKind::ServiceDllHijack || kind == TargetKind::RegistryHijack
             || kind == TargetKind::ComHijack || kind == TargetKind::UserChoiceHijack
-            || kind == TargetKind::AmsiTamper);
+            || kind == TargetKind::AmsiTamper || kind == TargetKind::DesktopShellHijack);
     if (!isDriverLike && !isDeepReg && kind != TargetKind::WindowsService) {
         return std::nullopt;
     }
@@ -424,10 +444,15 @@ std::optional<DetectionHit> DriverAndRegistryDetector::evaluate(const InspectCon
     }
 
     // -------------------------------------------------------------------------
-    // 8. Default-App UserChoice Hijack (http/https/.html/.pdf/.zip/.rar/.7z/.jpg)
+    // 8. Default-App UserChoice Hijack (27 assocs across 5 categories + ProgId->EXE verification)
     // -------------------------------------------------------------------------
     if (kind == TargetKind::UserChoiceHijack) {
         const std::string progLower = toLowerAscii(wideToUtf8(ctx.target.commandLine));
+        const std::string metaLow = toLowerAscii(wideToUtf8(ctx.target.extraMeta));
+        const bool isUwp = (metaLow.find("uwp=1") != std::string::npos) || progLower.starts_with("appx");
+        const bool isRealtime = (metaLow.find("realtime=1") != std::string::npos);
+
+        // 8a. Tier A: Exact / prefix known PUP ProgId match
         if (!progLower.empty()) {
             for (const auto &pat : ctx.rules.hijackProgIdsLower) {
                 if (pat.empty()) continue;
@@ -436,12 +461,239 @@ std::optional<DetectionHit> DriverAndRegistryDetector::evaluate(const InspectCon
                         : (progLower == pat);
                 if (matched) {
                     return makeHit(ctx, "HIJACK.UserChoice.ProgId",
-                            "Default App / Browser UserChoice Hijacked", "hijack", Severity::High,
-                            "UserChoice for '" + wideToUtf8(ctx.target.extraMeta) + "' points to known PUP ProgId '"
+                            "Default App UserChoice Hijacked", "hijack", Severity::High,
+                            "UserChoice (" + ctx.target.displayName + ") points to known PUP ProgId '"
                                     + wideToUtf8(ctx.target.commandLine)
                                     + "' (restore via Windows Settings -> Default Apps).");
                 }
             }
+        }
+
+        // 8b. Tier B: ProgId -> real EXE reverse attribution (defeats brand-new rebranded ProgIds!)
+        if (!isUwp && !ctx.target.filePath.empty()) {
+            for (const auto &signer : allSigners) {
+                const std::string sLow = toLowerAscii(signer);
+                for (const auto &r : ctx.rules.pupSigners) {
+                    if (!r.matchContainsLower.empty() && sLow.find(r.matchContainsLower) != std::string::npos) {
+                        return makeHit(ctx, "HIJACK.UserChoice.PupHandler",
+                                "Default App Redirected to PUP-Signed Application", "hijack", Severity::High,
+                                "Default handler for " + ctx.target.displayName + " (ProgId '"
+                                        + wideToUtf8(ctx.target.commandLine) + "') resolves to PUP-signed binary: "
+                                        + wideToUtf8(ctx.target.filePath) + " [" + signer
+                                        + "] (restore via Windows Settings -> Default Apps).");
+                    }
+                }
+            }
+
+            if (!ctx.isMicrosoftSigned && !ctx.signatureTrusted) {
+                const std::string fileNameLow = toLowerAscii(
+                        wideToUtf8(std::filesystem::path(ctx.target.filePath).filename().wstring()));
+                const std::string compLow = toLowerAscii(ctx.metadata.companyName);
+                const std::string prodLow = toLowerAscii(ctx.metadata.productName);
+                for (const auto &rule : ctx.rules.pupMetadata) {
+                    const bool mHit = containsAnyLower(fileNameLow, rule.filenameContainsLower)
+                            || containsAnyLower(compLow, rule.companyContainsLower)
+                            || containsAnyLower(prodLow, rule.productContainsLower)
+                            || containsAnyLower(pathLower, rule.pathContainsLower);
+                    if (mHit) {
+                        return makeHit(ctx, "HIJACK.UserChoice.PupHandler",
+                                "Default App Redirected to Known PUP Application", "hijack", Severity::High,
+                                "Default handler for " + ctx.target.displayName + " (ProgId '"
+                                        + wideToUtf8(ctx.target.commandLine) + "') resolves to PUP binary ("
+                                        + rule.id + "): " + wideToUtf8(ctx.target.filePath)
+                                        + " (restore via Windows Settings -> Default Apps).");
+                    }
+                }
+
+                // Unsigned handler residing in transient Temp / $PLUGINSDIR / Public drop folder
+                // (never flag legitimate per-user open-source installs like %LocalAppData%\Chromium or %LocalAppData%\Programs)
+                if (isTransientDropPathLower(pathLower) && fileExists && !ctx.signature.isValid) {
+                    return makeHit(ctx, "HIJACK.UserChoice.PupHandler",
+                            "Default App Redirected to Unsigned Temp/Drop Binary", "hijack", Severity::High,
+                            "Default handler for " + ctx.target.displayName + " resolves to unsigned binary in temporary drop directory: "
+                                    + wideToUtf8(ctx.target.filePath)
+                                    + " (restore via Windows Settings -> Default Apps).");
+                }
+            }
+        }
+
+        // 8c. Tier C: Real-time unexpected default-app takeover (NEVER fires during static scans!)
+        if (isRealtime && !isUwp && !ctx.target.baselineValue.empty()
+                && !ctx.isMicrosoftSigned && !ctx.signatureTrusted) {
+            return makeHit(ctx, "HIJACK.UserChoice.UnexpectedChange",
+                    "Real-Time Default App Association Changed", "hijack", Severity::Medium,
+                    "Default app for " + ctx.target.displayName + " changed from '"
+                            + wideToUtf8(ctx.target.baselineValue) + "' to '"
+                            + wideToUtf8(ctx.target.commandLine) + "'"
+                            + (ctx.target.filePath.empty() ? "" : (" -> " + wideToUtf8(ctx.target.filePath)))
+                            + " (signer: " + (ctx.signature.signerName.empty() ? "Unsigned" : ctx.signature.signerName)
+                            + "). Open Windows Default Apps if unintended.");
+        }
+        return std::nullopt;
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. Desktop Wallpaper & Desktop Shell 5-Vector Hijack Defense (v1.1.7)
+    // -------------------------------------------------------------------------
+    if (kind == TargetKind::DesktopShellHijack) {
+        const std::string metaLow = toLowerAscii(wideToUtf8(ctx.target.extraMeta));
+        const std::string cmdLow = toLowerAscii(wideToUtf8(ctx.target.commandLine));
+        const std::string valLow = toLowerAscii(wideToUtf8(ctx.target.extraValueName));
+
+        // 10a. Wallpaper Group Policy Lock (Policies\System\Wallpaper, NoDispBackgroundPage, NoChangingWallPaper)
+        if (metaLow.find("wallpaper_policy_lock") != std::string::npos) {
+            const bool isDomain = (metaLow.find("domain=1") != std::string::npos);
+            const bool suspWp = containsAnyLower(cmdLow, ctx.rules.suspiciousWallpaperPathFragmentsLower)
+                    || containsAnyLower(cmdLow, ctx.rules.suspiciousDriverPathFragmentsLower);
+            if (!isDomain || suspWp) {
+                return makeHit(ctx, "HIJACK.Desktop.WallpaperPolicyLock",
+                        "Desktop Wallpaper Locked by Policy Registry Key", "hijack", Severity::High,
+                        "Wallpaper change is locked via " + wideToUtf8(ctx.target.extraLocation)
+                                + "\\" + wideToUtf8(ctx.target.extraValueName)
+                                + " = '" + wideToUtf8(ctx.target.commandLine) + "'.");
+            }
+            return std::nullopt;
+        }
+
+        // 10b. Malicious Desktop .url Shortcut (e.g. fake Taobao / affiliate homepage .url)
+        if (metaLow.find("desktop_url_shortcut") != std::string::npos) {
+            // Never flag legitimate game launchers (Steam / Epic / Ubisoft / GOG)
+            if (cmdLow.starts_with("steam://") || cmdLow.starts_with("com.epicgames.launcher://")
+                    || cmdLow.starts_with("uplay://") || cmdLow.starts_with("battlenet://")) {
+                return std::nullopt;
+            }
+            const std::string iconLow = toLowerAscii(wideToUtf8(ctx.target.extraValueName));
+            for (const auto &pat : ctx.rules.maliciousUrlShortcutPatternsLower) {
+                if (!pat.empty() && (cmdLow.find(pat) != std::string::npos
+                                         || iconLow.find(pat) != std::string::npos)) {
+                    return makeHit(ctx, "HIJACK.Desktop.MaliciousUrlShortcut",
+                            "Malicious Promotional Desktop .url Shortcut", "hijack", Severity::High,
+                            "Desktop shortcut '" + ctx.target.displayName + "' points to promotional/hijack URL matching '"
+                                    + pat + "': " + wideToUtf8(ctx.target.commandLine));
+                }
+            }
+            return std::nullopt;
+        }
+
+        // 10c. Screensaver Ad Hijack (Control Panel\Desktop\SCRNSAVE.EXE)
+        if (metaLow.find("screensaver_ad") != std::string::npos) {
+            if (!ctx.target.filePath.empty() && isUnderWindowsSystemDir(ctx.target.filePath)
+                    && ctx.isMicrosoftSigned) {
+                return std::nullopt;
+            }
+            for (const auto &signer : allSigners) {
+                const std::string sLow = toLowerAscii(signer);
+                for (const auto &r : ctx.rules.pupSigners) {
+                    if (!r.matchContainsLower.empty() && sLow.find(r.matchContainsLower) != std::string::npos) {
+                        return makeHit(ctx, "HIJACK.Desktop.ScreensaverAd",
+                                "PUP Lockscreen / Screensaver Ad Hijack", "hijack", Severity::High,
+                                "SCRNSAVE.EXE points to PUP-signed screensaver: "
+                                        + wideToUtf8(ctx.target.filePath) + " (" + signer + ").");
+                    }
+                }
+            }
+            if (containsAnyLower(cmdLow, ctx.rules.suspiciousWallpaperPathFragmentsLower)
+                    || containsAnyLower(pathLower, ctx.rules.suspiciousWallpaperPathFragmentsLower)) {
+                return makeHit(ctx, "HIJACK.Desktop.ScreensaverAd",
+                        "Known Adware Lockscreen / Screensaver Detected", "hijack", Severity::High,
+                        "SCRNSAVE.EXE matches known lockscreen adware path: " + wideToUtf8(ctx.target.commandLine));
+            }
+            if (!ctx.isMicrosoftSigned && !ctx.signatureTrusted
+                    && isTransientDropPathLower(pathLower)) {
+                return makeHit(ctx, "HIJACK.Desktop.ScreensaverAd",
+                        "Untrusted Screensaver Loaded from Temporary Drop Directory", "hijack", Severity::High,
+                        "SCRNSAVE.EXE points to non-trusted binary in temporary drop path: "
+                                + wideToUtf8(ctx.target.filePath) + " (" + ctx.signature.statusText + ").");
+            }
+            return std::nullopt;
+        }
+
+        // 10d. Wallpaper Image Path pointing inside known PUP wallpaper ad folder
+        if (metaLow.find("wallpaper_path") != std::string::npos) {
+            if (containsAnyLower(cmdLow, ctx.rules.suspiciousWallpaperPathFragmentsLower)) {
+                return makeHit(ctx, "HIJACK.Desktop.WallpaperPupPath",
+                        "Desktop Wallpaper Set by Known PUP Wallpaper Suite", "hijack", Severity::Medium,
+                        "Control Panel\\Desktop\\Wallpaper points inside known PUP wallpaper directory: "
+                                + wideToUtf8(ctx.target.commandLine));
+            }
+            return std::nullopt;
+        }
+
+        // 10e. Desktop Background Context Menu Ad (Directory\Background\shell & shellex)
+        if (metaLow.find("desktop_context_menu") != std::string::npos) {
+            for (const auto &signer : allSigners) {
+                const std::string sLow = toLowerAscii(signer);
+                for (const auto &r : ctx.rules.pupSigners) {
+                    if (!r.matchContainsLower.empty() && sLow.find(r.matchContainsLower) != std::string::npos) {
+                        return makeHit(ctx, "HIJACK.Desktop.ContextMenuAd",
+                                "PUP Desktop Right-Click Context Menu Injection", "hijack", Severity::High,
+                                "Desktop context menu '" + ctx.target.displayName + "' invokes PUP-signed binary: "
+                                        + wideToUtf8(ctx.target.filePath) + " (" + signer + ").");
+                    }
+                }
+            }
+            if (!ctx.isMicrosoftSigned && !ctx.signatureTrusted) {
+                const std::string fileNameLow = ctx.target.filePath.empty() ? std::string()
+                        : toLowerAscii(wideToUtf8(std::filesystem::path(ctx.target.filePath).filename().wstring()));
+                for (const auto &rule : ctx.rules.pupMetadata) {
+                    if (containsAnyLower(fileNameLow, rule.filenameContainsLower)
+                            || containsAnyLower(pathLower, rule.pathContainsLower)) {
+                        return makeHit(ctx, "HIJACK.Desktop.ContextMenuAd",
+                                "PUP Desktop Right-Click Context Menu Injection", "hijack", Severity::High,
+                                "Desktop context menu '" + ctx.target.displayName + "' matches PUP rule "
+                                        + rule.id + ": " + wideToUtf8(ctx.target.filePath));
+                    }
+                }
+                if (isTransientDropPathLower(pathLower)
+                        && fileExists && !ctx.signature.isValid) {
+                    return makeHit(ctx, "HIJACK.Desktop.ContextMenuAd",
+                            "Untrusted Desktop Context Menu from Temporary Drop Directory", "hijack", Severity::High,
+                            "Desktop context menu '" + ctx.target.displayName
+                                    + "' runs unsigned binary from temporary drop path: " + wideToUtf8(ctx.target.filePath));
+                }
+            }
+            return std::nullopt;
+        }
+
+        // 10f. Fake Desktop NameSpace Icon (undeletable ad/shopping/game icons via Explorer\Desktop\NameSpace)
+        if (metaLow.find("desktop_namespace") != std::string::npos) {
+            std::string clsidLow;
+            if (auto pos = metaLow.find("clsid="); pos != std::string::npos) {
+                clsidLow = metaLow.substr(pos + 6);
+                if (auto semi = clsidLow.find(';'); semi != std::string::npos) {
+                    clsidLow = clsidLow.substr(0, semi);
+                }
+            }
+            if (!clsidLow.empty() && isInListLower(ctx.rules.protectedDesktopNamespacesLower, clsidLow)) {
+                return std::nullopt;
+            }
+            for (const auto &signer : allSigners) {
+                const std::string sLow = toLowerAscii(signer);
+                for (const auto &r : ctx.rules.pupSigners) {
+                    if (!r.matchContainsLower.empty() && sLow.find(r.matchContainsLower) != std::string::npos) {
+                        return makeHit(ctx, "HIJACK.Desktop.FakeNamespaceIcon",
+                                "Fake Undeletable Desktop Icon (PUP NameSpace CLSID)", "hijack", Severity::High,
+                                "Desktop NameSpace " + clsidLow + " ('" + ctx.target.displayName
+                                        + "') loads PUP-signed binary: " + wideToUtf8(ctx.target.filePath)
+                                        + " (" + signer + ").");
+                    }
+                }
+            }
+            if (containsAnyLower(cmdLow, ctx.rules.maliciousUrlShortcutPatternsLower)) {
+                return makeHit(ctx, "HIJACK.Desktop.FakeNamespaceIcon",
+                        "Fake Undeletable Desktop Promotional Icon (NameSpace CLSID)", "hijack", Severity::High,
+                        "Desktop NameSpace " + clsidLow + " launches promotional URL: "
+                                + wideToUtf8(ctx.target.commandLine));
+            }
+            if (!ctx.isMicrosoftSigned && !ctx.signatureTrusted
+                    && isTransientDropPathLower(pathLower)
+                    && fileExists && !ctx.signature.isValid) {
+                return makeHit(ctx, "HIJACK.Desktop.FakeNamespaceIcon",
+                        "Untrusted Fake Desktop Icon (NameSpace CLSID)", "hijack", Severity::High,
+                        "Desktop NameSpace " + clsidLow + " points to unsigned binary in temporary drop directory: "
+                                + wideToUtf8(ctx.target.filePath));
+            }
+            return std::nullopt;
         }
         return std::nullopt;
     }

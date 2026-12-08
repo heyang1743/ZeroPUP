@@ -80,6 +80,11 @@ struct RuleSnapshot {
     std::vector<std::string> suspiciousArgPatternsLower;
     std::vector<std::string> hijackProgIdsLower;
 
+    // v1.1.7 Desktop Wallpaper / Shell / .url Hijack rules
+    std::vector<std::string> maliciousUrlShortcutPatternsLower;
+    std::vector<std::string> suspiciousWallpaperPathFragmentsLower;
+    std::vector<std::string> protectedDesktopNamespacesLower;
+
     // v1.1.2 Golden Baseline & BYOVD/Driver rules
     std::vector<std::string> microsoftSignersLower;
     std::vector<std::string> criticalOsServicesLower;

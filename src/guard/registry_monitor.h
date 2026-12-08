@@ -40,6 +40,17 @@ public:
     static bool recordBurstEvent(std::vector<uint64_t> &timestampsMs, uint64_t nowMs,
             uint64_t windowMs = 10000ULL, size_t threshold = 3);
 
+    // v1.1.7 Per-category UserChoice change coalescing (prevents alert storms when a PUP hijacks 6+ image exts at once).
+    struct AssocChangeItem {
+        std::wstring assocLabel;
+        std::string category;
+        std::wstring oldProgId;
+        std::wstring newProgId;
+        std::wstring location;
+    };
+    static std::vector<ScanTarget> coalesceAssocChanges(
+            const std::vector<AssocChangeItem> &changes, const std::wstring &sid);
+
 private:
     struct ServiceSnap {
         std::wstring imagePath;
@@ -53,7 +64,9 @@ private:
     void watchSingleKeyThread(HKEY root, std::wstring rootLabel, std::wstring subKey, bool isSandbox);
     void watchAmsiProvidersThread(std::wstring subKey);
     void watchAmsiWshThread(HKEY root, std::wstring rootLabel, std::wstring subKey);
-    void watchUserChoiceThread(HKEY root, std::wstring rootLabel, std::wstring subKey, std::wstring assocLabel);
+    void watchUserChoiceSubtreeThread(HKEY root, std::wstring rootLabel, std::wstring sid, bool urlProtocols);
+    void watchDesktopShellUserThread(HKEY root, std::wstring rootLabel, std::wstring sid);
+    void watchDesktopNamespaceMachineThread();
 
     bool waitDebounced(HKEY hKey, HANDLE hChangeEvent, bool watchSubtree);
 

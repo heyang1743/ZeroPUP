@@ -1,6 +1,7 @@
 #include "guard/registry_monitor.h"
 #include "common/logger.h"
 #include "common/paths.h"
+#include "core/inspect/assoc_resolver.h"
 
 #include <algorithm>
 #include <unordered_set>
@@ -133,7 +134,7 @@ void RegistryMonitor::start(ChangeCallback callback)
     m_threads.emplace_back(&RegistryMonitor::watchAmsiProvidersThread, this,
             std::wstring(L"SOFTWARE\\WOW6432Node\\Microsoft\\AMSI\\Providers"));
 
-    // v1.1.4 Per-user WSH AmsiEnable & http/https UserChoice real-time watchers (Session-0 safe via HKEY_USERS)
+    // v1.1.4/v1.1.7 Per-user WSH AmsiEnable, 2-thread UserChoice subtree (27 assocs), & Desktop Shell watchers
     {
         DWORD idx = 0;
         wchar_t sidBuf[256];
@@ -149,18 +150,22 @@ void RegistryMonitor::start(ChangeCallback callback)
 
             m_threads.emplace_back(&RegistryMonitor::watchAmsiWshThread, this, HKEY_USERS,
                     std::wstring(L"HKU"), sid + L"\\Software\\Microsoft\\Windows Script\\Settings");
-            m_threads.emplace_back(&RegistryMonitor::watchUserChoiceThread, this, HKEY_USERS,
-                    std::wstring(L"HKU"),
-                    sid + L"\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\http\\UserChoice",
-                    std::wstring(L"http"));
-            m_threads.emplace_back(&RegistryMonitor::watchUserChoiceThread, this, HKEY_USERS,
-                    std::wstring(L"HKU"),
-                    sid + L"\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https\\UserChoice",
-                    std::wstring(L"https"));
+            // 1 subtree thread for UrlAssociations (http/https) + 1 subtree thread for FileExts (25 exts)
+            m_threads.emplace_back(&RegistryMonitor::watchUserChoiceSubtreeThread, this,
+                    HKEY_USERS, std::wstring(L"HKU"), sid, true);
+            m_threads.emplace_back(&RegistryMonitor::watchUserChoiceSubtreeThread, this,
+                    HKEY_USERS, std::wstring(L"HKU"), sid, false);
+            // 1 multiplexed thread for Control Panel\Desktop + Wallpaper Policies
+            m_threads.emplace_back(&RegistryMonitor::watchDesktopShellUserThread, this,
+                    HKEY_USERS, std::wstring(L"HKU"), sid);
         }
     }
 
-    logInfo("RegistryMonitor", "Started real-time critical registry, AMSI, UserChoice & driver hijack monitoring");
+    // Machine-wide Desktop NameSpace & Context Menu monitor (1 lightweight thread)
+    m_threads.emplace_back(&RegistryMonitor::watchDesktopNamespaceMachineThread, this);
+
+    logInfo("RegistryMonitor",
+            "Started real-time critical registry, AMSI, 6-category UserChoice, Desktop Shell & driver hijack monitoring");
 }
 
 void RegistryMonitor::startSandboxKeyForTest(
@@ -656,11 +661,79 @@ void RegistryMonitor::watchAmsiWshThread(HKEY root, std::wstring rootLabel, std:
     RegCloseKey(hKey);
 }
 
-void RegistryMonitor::watchUserChoiceThread(
-        HKEY root, std::wstring rootLabel, std::wstring subKey, std::wstring assocLabel)
+std::vector<ScanTarget> RegistryMonitor::coalesceAssocChanges(
+        const std::vector<AssocChangeItem> &changes, const std::wstring &sid)
 {
+    struct Group {
+        std::string category;
+        std::wstring newProgId;
+        std::wstring oldProgId;
+        std::wstring firstLocation;
+        std::vector<std::wstring> labels;
+    };
+
+    std::vector<Group> groups;
+    for (const auto &ch : changes) {
+        if (ch.newProgId.empty()) continue;
+        const std::wstring newLow = toLowerWide(ch.newProgId);
+        auto it = std::find_if(groups.begin(), groups.end(), [&](const Group &g) {
+            return g.category == ch.category && toLowerWide(g.newProgId) == newLow;
+        });
+        if (it == groups.end()) {
+            Group g;
+            g.category = ch.category;
+            g.newProgId = ch.newProgId;
+            g.oldProgId = ch.oldProgId;
+            g.firstLocation = ch.location;
+            g.labels.push_back(ch.assocLabel);
+            groups.push_back(std::move(g));
+        } else {
+            it->labels.push_back(ch.assocLabel);
+            if (it->oldProgId.empty() && !ch.oldProgId.empty()) {
+                it->oldProgId = ch.oldProgId;
+            }
+        }
+    }
+
+    std::vector<ScanTarget> out;
+    out.reserve(groups.size());
+    for (const auto &g : groups) {
+        const ProgIdResolution resolved = resolveProgIdForSid(sid, g.newProgId);
+        std::string labelSummary;
+        const size_t showCount = std::min<size_t>(g.labels.size(), 3);
+        for (size_t i = 0; i < showCount; ++i) {
+            if (i > 0) labelSummary += ", ";
+            labelSummary += wideToUtf8(g.labels[i]);
+        }
+        if (g.labels.size() > showCount) {
+            labelSummary += " +" + std::to_string(g.labels.size() - showCount);
+        }
+
+        ScanTarget t;
+        t.kind = TargetKind::UserChoiceHijack;
+        t.displayName = assocCategoryDisplayName(g.category) + " (" + labelSummary + ")";
+        t.commandLine = g.newProgId;
+        t.filePath = resolved.executablePath;
+        t.extraLocation = g.firstLocation;
+        t.extraValueName = L"ProgId";
+        t.extraMeta = L"assoc=" + g.labels.front()
+                + L";cat=" + utf8ToWide(g.category)
+                + (resolved.isUwpApp ? L";uwp=1" : L";uwp=0")
+                + L";realtime=1;count=" + std::to_wstring(g.labels.size());
+        t.baselineValue = g.oldProgId;
+        out.push_back(std::move(t));
+    }
+    return out;
+}
+
+void RegistryMonitor::watchUserChoiceSubtreeThread(
+        HKEY root, std::wstring rootLabel, std::wstring sid, bool urlProtocols)
+{
+    const std::wstring baseSub = sid
+            + (urlProtocols ? L"\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations"
+                            : L"\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts");
     HKEY hKey = nullptr;
-    if (RegOpenKeyExW(root, subKey.c_str(), 0, KEY_NOTIFY | KEY_READ, &hKey) != ERROR_SUCCESS) {
+    if (RegOpenKeyExW(root, baseSub.c_str(), 0, KEY_NOTIFY | KEY_READ, &hKey) != ERROR_SUCCESS) {
         return;
     }
     HANDLE hEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -669,31 +742,260 @@ void RegistryMonitor::watchUserChoiceThread(
         return;
     }
 
-    std::wstring baselineProgId;
-    queryStringVal(hKey, L"ProgId", baselineProgId);
+    auto snapshotWatched = [&]() {
+        std::unordered_map<std::wstring, std::wstring> snap;
+        for (const auto &entry : watchedDefaultAppAssociations()) {
+            if (entry.isUrlProtocol != urlProtocols) continue;
+            std::wstring rel = std::wstring(entry.label) + L"\\UserChoice";
+            HKEY hUc = nullptr;
+            if (RegOpenKeyExW(hKey, rel.c_str(), 0, KEY_READ, &hUc) == ERROR_SUCCESS) {
+                std::wstring progId;
+                if (queryStringVal(hUc, L"ProgId", progId) && !progId.empty()) {
+                    snap[toLowerWide(entry.label)] = std::move(progId);
+                }
+                RegCloseKey(hUc);
+            }
+        }
+        return snap;
+    };
+
+    auto baseline = snapshotWatched();
+    // 5-second per-(category, newProgId) cooldown to avoid duplicate alerts across adjacent debounce waves
+    std::unordered_map<std::string, uint64_t> recentCategoryAlerts;
 
     while (m_running.load()) {
         ResetEvent(hEvt);
-        if (!waitDebounced(hKey, hEvt, false)) break;
+        if (!waitDebounced(hKey, hEvt, true)) break;
 
-        std::wstring curProgId;
-        queryStringVal(hKey, L"ProgId", curProgId);
-        if (!curProgId.empty() && toLowerWide(curProgId) != toLowerWide(baselineProgId)) {
-            ScanTarget t;
-            t.kind = TargetKind::UserChoiceHijack;
-            t.displayName = "UserChoice (" + wideToUtf8(assocLabel) + ")";
-            t.commandLine = curProgId;
-            t.extraLocation = rootLabel + L"\\" + subKey;
-            t.extraValueName = L"ProgId";
-            t.extraMeta = assocLabel;
-            t.baselineValue = baselineProgId;
-            if (m_callback) m_callback(t);
-            baselineProgId = curProgId;
+        auto current = snapshotWatched();
+        std::vector<AssocChangeItem> changes;
+        for (const auto &entry : watchedDefaultAppAssociations()) {
+            if (entry.isUrlProtocol != urlProtocols) continue;
+            const std::wstring keyLow = toLowerWide(entry.label);
+            auto curIt = current.find(keyLow);
+            if (curIt == current.end() || curIt->second.empty()) continue;
+            auto oldIt = baseline.find(keyLow);
+            const std::wstring oldProg = (oldIt != baseline.end()) ? oldIt->second : L"";
+            if (toLowerWide(curIt->second) != toLowerWide(oldProg)) {
+                AssocChangeItem item;
+                item.assocLabel = entry.label;
+                item.category = wideToUtf8(entry.category);
+                item.oldProgId = oldProg;
+                item.newProgId = curIt->second;
+                item.location = rootLabel + L"\\" + baseSub + L"\\" + entry.label + L"\\UserChoice";
+                changes.push_back(std::move(item));
+            }
+        }
+        baseline = std::move(current);
+
+        if (!changes.empty() && m_callback) {
+            const uint64_t nowMs = GetTickCount64();
+            auto targets = coalesceAssocChanges(changes, sid);
+            for (const auto &t : targets) {
+                const std::string dedupKey = toLowerAscii(wideToUtf8(t.extraMeta)) + "|"
+                        + toLowerAscii(wideToUtf8(t.commandLine));
+                // Extract cat + progId for 5-second per-category dedup
+                std::string catKey = assocCategoryFromLabel(changes.front().assocLabel) + "|"
+                        + toLowerAscii(wideToUtf8(t.commandLine));
+                if (auto pos = t.extraMeta.find(L"cat="); pos != std::wstring::npos) {
+                    std::wstring rest = t.extraMeta.substr(pos + 4);
+                    if (auto semi = rest.find(L';'); semi != std::wstring::npos) {
+                        rest = rest.substr(0, semi);
+                    }
+                    catKey = toLowerAscii(wideToUtf8(rest)) + "|" + toLowerAscii(wideToUtf8(t.commandLine));
+                }
+                auto rit = recentCategoryAlerts.find(catKey);
+                if (rit != recentCategoryAlerts.end() && (nowMs - rit->second) < 5000ULL) {
+                    continue;
+                }
+                recentCategoryAlerts[catKey] = nowMs;
+                (void)dedupKey;
+                m_callback(t);
+            }
         }
     }
 
     CloseHandle(hEvt);
     RegCloseKey(hKey);
+}
+
+void RegistryMonitor::watchDesktopShellUserThread(
+        HKEY root, std::wstring rootLabel, std::wstring sid)
+{
+    const std::wstring cpDeskSub = sid + L"\\Control Panel\\Desktop";
+    const std::wstring polSysSub = sid + L"\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System";
+    const bool domainJoined = isDomainJoinedMachine();
+    const std::wstring domTag = domainJoined ? L"wallpaper_policy_lock;domain=1" : L"wallpaper_policy_lock;domain=0";
+
+    HKEY hDesk = nullptr;
+    RegOpenKeyExW(root, cpDeskSub.c_str(), 0, KEY_NOTIFY | KEY_READ, &hDesk);
+    HKEY hPol = nullptr;
+    RegOpenKeyExW(root, polSysSub.c_str(), 0, KEY_NOTIFY | KEY_READ, &hPol);
+
+    if (!hDesk && !hPol) {
+        return;
+    }
+
+    HANDLE hEvtDesk = hDesk ? CreateEventW(nullptr, TRUE, FALSE, nullptr) : nullptr;
+    HANDLE hEvtPol = hPol ? CreateEventW(nullptr, TRUE, FALSE, nullptr) : nullptr;
+
+    std::wstring baseScr, baseWp, basePolWp;
+    DWORD baseNoDisp = 0;
+    if (hDesk) {
+        queryStringVal(hDesk, L"SCRNSAVE.EXE", baseScr);
+        queryStringVal(hDesk, L"Wallpaper", baseWp);
+    }
+    if (hPol) {
+        queryStringVal(hPol, L"Wallpaper", basePolWp);
+        baseNoDisp = queryDwordVal(hPol, L"NoDispBackgroundPage", 0);
+    }
+
+    while (m_running.load()) {
+        HANDLE waits[3] = { m_stopEvent, nullptr, nullptr };
+        DWORD count = 1;
+        DWORD deskIdx = 99, polIdx = 99;
+        if (hDesk && hEvtDesk) {
+            ResetEvent(hEvtDesk);
+            if (RegNotifyChangeKeyValue(hDesk, FALSE, kNotifyFilter, hEvtDesk, TRUE) == ERROR_SUCCESS) {
+                deskIdx = count;
+                waits[count++] = hEvtDesk;
+            }
+        }
+        if (hPol && hEvtPol) {
+            ResetEvent(hEvtPol);
+            if (RegNotifyChangeKeyValue(hPol, FALSE, kNotifyFilter, hEvtPol, TRUE) == ERROR_SUCCESS) {
+                polIdx = count;
+                waits[count++] = hEvtPol;
+            }
+        }
+        if (count == 1) break;
+
+        DWORD wr = WaitForMultipleObjects(count, waits, FALSE, INFINITE);
+        if (wr == WAIT_OBJECT_0 || !m_running.load()) break;
+
+        // Brief coalescing pause
+        if (WaitForSingleObject(m_stopEvent, 350) == WAIT_OBJECT_0 || !m_running.load()) break;
+
+        if (wr == WAIT_OBJECT_0 + deskIdx && hDesk) {
+            std::wstring curScr, curWp;
+            queryStringVal(hDesk, L"SCRNSAVE.EXE", curScr);
+            queryStringVal(hDesk, L"Wallpaper", curWp);
+            if (!curScr.empty() && toLowerWide(curScr) != toLowerWide(baseScr)) {
+                ScanTarget t;
+                t.kind = TargetKind::DesktopShellHijack;
+                t.displayName = "Screensaver (SCRNSAVE.EXE)";
+                t.commandLine = curScr;
+                t.filePath = normalizeNtDevicePath(extractExecutableFromCommandLine(curScr));
+                t.extraLocation = rootLabel + L"\\" + cpDeskSub;
+                t.extraValueName = L"SCRNSAVE.EXE";
+                t.extraMeta = L"screensaver_ad";
+                t.baselineValue = baseScr;
+                if (m_callback) m_callback(t);
+            }
+            if (!curWp.empty() && toLowerWide(curWp) != toLowerWide(baseWp)) {
+                ScanTarget t;
+                t.kind = TargetKind::DesktopShellHijack;
+                t.displayName = "Desktop Wallpaper";
+                t.commandLine = curWp;
+                t.extraLocation = rootLabel + L"\\" + cpDeskSub;
+                t.extraValueName = L"Wallpaper";
+                t.extraMeta = L"wallpaper_path";
+                t.baselineValue = baseWp;
+                if (m_callback) m_callback(t);
+            }
+            baseScr = curScr;
+            baseWp = curWp;
+        }
+
+        if (wr == WAIT_OBJECT_0 + polIdx && hPol) {
+            std::wstring curPolWp;
+            queryStringVal(hPol, L"Wallpaper", curPolWp);
+            DWORD curNoDisp = queryDwordVal(hPol, L"NoDispBackgroundPage", 0);
+            if (!curPolWp.empty() && toLowerWide(curPolWp) != toLowerWide(basePolWp)) {
+                ScanTarget t;
+                t.kind = TargetKind::DesktopShellHijack;
+                t.displayName = "Wallpaper Policy Lock";
+                t.commandLine = curPolWp;
+                t.extraLocation = rootLabel + L"\\" + polSysSub;
+                t.extraValueName = L"Wallpaper";
+                t.extraMeta = domTag;
+                t.baselineValue = basePolWp;
+                if (m_callback) m_callback(t);
+            }
+            if (curNoDisp != 0 && curNoDisp != baseNoDisp) {
+                ScanTarget t;
+                t.kind = TargetKind::DesktopShellHijack;
+                t.displayName = "Wallpaper Settings Disabled (NoDispBackgroundPage)";
+                t.commandLine = std::to_wstring(curNoDisp);
+                t.extraLocation = rootLabel + L"\\" + polSysSub;
+                t.extraValueName = L"NoDispBackgroundPage";
+                t.extraMeta = domTag;
+                t.baselineValue = L"0";
+                if (m_callback) m_callback(t);
+            }
+            basePolWp = curPolWp;
+            baseNoDisp = curNoDisp;
+        }
+    }
+
+    if (hEvtDesk) CloseHandle(hEvtDesk);
+    if (hEvtPol) CloseHandle(hEvtPol);
+    if (hDesk) RegCloseKey(hDesk);
+    if (hPol) RegCloseKey(hPol);
+}
+
+void RegistryMonitor::watchDesktopNamespaceMachineThread()
+{
+    const std::wstring nsSub = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Desktop\\NameSpace";
+    HKEY hNs = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, nsSub.c_str(), 0, KEY_NOTIFY | KEY_READ, &hNs) != ERROR_SUCCESS) {
+        return;
+    }
+    HANDLE hEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!hEvt) {
+        RegCloseKey(hNs);
+        return;
+    }
+
+    auto snapSubkeys = [&]() {
+        std::unordered_set<std::wstring> out;
+        DWORD idx = 0;
+        wchar_t buf[128];
+        while (true) {
+            DWORD len = 128;
+            if (RegEnumKeyExW(hNs, idx++, buf, &len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) {
+                break;
+            }
+            out.insert(toLowerWide(std::wstring(buf, len)));
+        }
+        return out;
+    };
+
+    auto baseline = snapSubkeys();
+    while (m_running.load()) {
+        ResetEvent(hEvt);
+        if (!waitDebounced(hNs, hEvt, true)) break;
+
+        auto current = snapSubkeys();
+        for (const auto &clsid : current) {
+            if (baseline.contains(clsid) || clsid.size() < 10 || clsid.front() != L'{') continue;
+            std::wstring rawCmd;
+            std::wstring backing = resolveClsidBackingPath(L"", clsid, &rawCmd);
+            ScanTarget t;
+            t.kind = TargetKind::DesktopShellHijack;
+            t.displayName = "Desktop Icon " + wideToUtf8(clsid);
+            t.commandLine = rawCmd;
+            t.filePath = backing;
+            t.extraLocation = L"HKLM\\" + nsSub + L"\\" + clsid;
+            t.extraValueName = L"";
+            t.extraMeta = L"desktop_namespace;clsid=" + clsid;
+            if (m_callback) m_callback(t);
+        }
+        baseline = std::move(current);
+    }
+
+    CloseHandle(hEvt);
+    RegCloseKey(hNs);
 }
 
 } // namespace zeropup

@@ -891,7 +891,12 @@ RemediationResult Cleaner::rollbackHijack(const DetectionHit &hit)
             }
             RegCloseKey(hKey);
         }
+        // 4. DesktopShellHijack rollback (v1.1.7: Wallpaper policy lock, screensaver, fake NameSpace, context menu, .url)
+    if (hit.targetKind == TargetKind::DesktopShellHijack) {
         return remediate(hit);
+    }
+
+    return remediate(hit);
     }
 
     // 3. RegistryHijack (Winlogon / AppInit_DLLs / AppCertDlls) rollback
@@ -919,6 +924,11 @@ RemediationResult Cleaner::rollbackHijack(const DetectionHit &hit)
                 RegCloseKey(hKey);
             }
         }
+    }
+
+    // 4. DesktopShellHijack rollback (v1.1.7: Wallpaper policy lock, screensaver, fake NameSpace, context menu, .url)
+    if (hit.targetKind == TargetKind::DesktopShellHijack) {
+        return remediate(hit);
     }
 
     return remediate(hit);
@@ -949,7 +959,9 @@ RemediationResult Cleaner::remediate(const DetectionHit &hit)
 
     // 2. Tier 1: Freeze related PUP process group (NtSuspendProcess) -> batch terminate
     int killed = 0;
-    if (hit.targetKind != TargetKind::KernelDriver && hit.targetKind != TargetKind::MinifilterDriver) {
+    if (hit.targetKind != TargetKind::KernelDriver && hit.targetKind != TargetKind::MinifilterDriver
+            && hit.targetKind != TargetKind::UserChoiceHijack
+            && hit.targetKind != TargetKind::DesktopShellHijack) {
         killed = freezeAndTerminateProcessGroup(hit.filePath, hit.pid);
         if (killed > 0) {
             notes += "Froze & terminated " + std::to_string(killed) + " process(es). ";
@@ -1109,6 +1121,86 @@ RemediationResult Cleaner::remediate(const DetectionHit &hit)
         // Never forge Microsoft UserChoice hashes (UCPD compliant) — guide user to Windows Default Apps.
         persistenceRemoved = false;
         notes += "UserChoice is OS hash-protected (UCPD compliant). Please restore via Windows Settings -> Default Apps. ";
+    } else if (hit.targetKind == TargetKind::DesktopShellHijack) {
+        const std::string metaLow = toLowerAscii(wideToUtf8(hit.relatedService));
+        if (metaLow.find("desktop_url_shortcut") != std::string::npos) {
+            // Malicious .url shortcut: directly quarantined below in Step 4 (reversible via Quarantine)
+            persistenceRemoved = false;
+        } else if (metaLow.find("desktop_context_menu") != std::string::npos
+                || metaLow.find("desktop_namespace") != std::string::npos) {
+            HKEY root = nullptr;
+            std::wstring subKey;
+            if (parseRegistryLoc(hit.location, root, subKey) && !subKey.empty()) {
+                if (HKEY hKey = openRegKeyWithTakeover(root, subKey, KEY_READ | KEY_SET_VALUE)) {
+                    std::wstring curVal;
+                    DWORD curType = REG_SZ;
+                    if (readRegString(hKey, L"", curVal, curType)) {
+                        m_vault.recordRegistryBackup(hit, hit.location, L"", curType, curVal);
+                    }
+                    RegCloseKey(hKey);
+                }
+                persistenceRemoved = (RegDeleteTreeW(root, subKey.c_str()) == ERROR_SUCCESS);
+                notes += persistenceRemoved
+                        ? "Removed rogue desktop shell/namespace registration (backed up to Quarantine). "
+                        : "Failed to remove desktop shell/namespace key. ";
+            }
+        } else {
+            // Wallpaper Policy Lock / SCRNSAVE.EXE / Wallpaper path hijack
+            HKEY root = nullptr;
+            std::wstring subKey;
+            if (parseRegistryLoc(hit.location, root, subKey) && !hit.valueName.empty()) {
+                if (HKEY hKey = openRegKeyWithTakeover(root, subKey, KEY_READ | KEY_SET_VALUE)) {
+                    DWORD type = 0, cb = 0;
+                    if (RegQueryValueExW(hKey, hit.valueName.c_str(), nullptr, &type, nullptr, &cb)
+                            == ERROR_SUCCESS) {
+                        if (type == REG_SZ || type == REG_EXPAND_SZ) {
+                            std::wstring curVal;
+                            DWORD curType = REG_SZ;
+                            if (readRegString(hKey, hit.valueName.c_str(), curVal, curType)) {
+                                m_vault.recordRegistryBackup(hit, hit.location, hit.valueName, curType, curVal);
+                            }
+                        } else if (type == REG_DWORD && cb == sizeof(DWORD)) {
+                            DWORD dw = 0;
+                            if (RegQueryValueExW(hKey, hit.valueName.c_str(), nullptr, &type,
+                                        reinterpret_cast<LPBYTE>(&dw), &cb) == ERROR_SUCCESS) {
+                                m_vault.recordRegistryBackup(
+                                        hit, hit.location, hit.valueName, REG_DWORD, std::to_wstring(dw));
+                            }
+                        }
+                    }
+
+                    const std::string valLow = toLowerAscii(wideToUtf8(hit.valueName));
+                    if (metaLow.find("wallpaper_policy_lock") != std::string::npos) {
+                        persistenceRemoved = (RegDeleteValueW(hKey, hit.valueName.c_str()) == ERROR_SUCCESS);
+                        notes += persistenceRemoved
+                                ? "Removed hostile wallpaper lock policy (wallpaper changing unlocked). "
+                                : "Failed to remove wallpaper lock policy value. ";
+                    } else if (!hit.baselineValue.empty()) {
+                        persistenceRemoved = (RegSetValueExW(hKey, hit.valueName.c_str(), 0, REG_SZ,
+                                                      reinterpret_cast<const BYTE *>(hit.baselineValue.c_str()),
+                                                      static_cast<DWORD>((hit.baselineValue.size() + 1) * sizeof(wchar_t)))
+                                == ERROR_SUCCESS);
+                        notes += persistenceRemoved
+                                ? ("Restored " + wideToUtf8(hit.valueName) + " to pre-hijack baseline. ")
+                                : ("Failed to restore " + wideToUtf8(hit.valueName) + ". ");
+                    } else if (valLow == "scrnsave.exe") {
+                        persistenceRemoved = (RegDeleteValueW(hKey, hit.valueName.c_str()) == ERROR_SUCCESS);
+                        notes += persistenceRemoved
+                                ? "Removed rogue screensaver (SCRNSAVE.EXE). "
+                                : "Failed to remove SCRNSAVE.EXE. ";
+                    } else {
+                        wchar_t emptyStr[1] = { L'\0' };
+                        persistenceRemoved = (RegSetValueExW(hKey, hit.valueName.c_str(), 0, REG_SZ,
+                                                      reinterpret_cast<const BYTE *>(emptyStr), sizeof(wchar_t))
+                                == ERROR_SUCCESS);
+                        notes += persistenceRemoved
+                                ? "Cleared hijacked desktop wallpaper registry path. "
+                                : "Failed to clear wallpaper registry path. ";
+                    }
+                    RegCloseKey(hKey);
+                }
+            }
+        }
     }
 
     // 4. Quarantine underlying binary (with Tier 1 NTFS ownership takeover & Tier 2 boot-time fallback)
@@ -1116,8 +1208,17 @@ RemediationResult Cleaner::remediate(const DetectionHit &hit)
     const bool hasFile = !hit.filePath.empty() && std::filesystem::is_regular_file(hit.filePath, ec);
     const bool isWinlogonRestore = (hit.targetKind == TargetKind::RegistryHijack
             && toLowerAscii(wideToUtf8(hit.location)).find("\\winlogon") != std::string::npos);
+    // Safety guard: never quarantine the backing EXE of a UserChoice or Desktop NameSpace/ContextMenu registry entry
+    // (removing the shell registration is clean & non-destructive; .url shortcuts & non-system rogue screensavers ARE quarantined).
+    const std::string desktopMetaLow = toLowerAscii(wideToUtf8(hit.relatedService));
+    const bool skipFileQuarantine = isWinlogonRestore
+            || (hit.targetKind == TargetKind::UserChoiceHijack)
+            || (hit.targetKind == TargetKind::DesktopShellHijack
+                    && desktopMetaLow.find("desktop_url_shortcut") == std::string::npos
+                    && (desktopMetaLow.find("screensaver_ad") == std::string::npos
+                            || isUnderWindowsSystemDir(hit.filePath)));
 
-    if (hasFile && !isWinlogonRestore) {
+    if (hasFile && !skipFileQuarantine) {
         std::string qErr;
         auto q = m_vault.quarantineFile(hit, qErr);
         if (!q) {

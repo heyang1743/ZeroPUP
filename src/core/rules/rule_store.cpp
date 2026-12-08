@@ -138,6 +138,47 @@ bool RuleStore::loadFromDirectory(const std::wstring &rulesDir, std::string &out
             next.suspiciousArgPatternsLower = parseLowerStringArray(sh.get("suspicious_arg_patterns"));
         }
         next.hijackProgIdsLower = parseLowerStringArray(root.get("hijack_progids"));
+
+        const auto &dsh = root.get("desktop_shell_hijack");
+        if (dsh.isObject()) {
+            next.maliciousUrlShortcutPatternsLower = parseLowerStringArray(dsh.get("malicious_url_patterns"));
+            next.suspiciousWallpaperPathFragmentsLower = parseLowerStringArray(dsh.get("suspicious_wallpaper_paths"));
+            next.protectedDesktopNamespacesLower = parseLowerStringArray(dsh.get("protected_desktop_namespaces"));
+        }
+        if (next.protectedDesktopNamespacesLower.empty()) {
+            next.protectedDesktopNamespacesLower = {
+                "{645ff040-5081-101b-9f08-00aa002f954e}", // Recycle Bin
+                "{20d04fe0-3aea-1069-a2d8-08002b30309d}", // This PC
+                "{f02c1a0d-be21-4350-88b0-7367fc96ef3c}", // Network
+                "{5399e694-6ce5-4d6c-8fce-1d8870fdcba0}", // Control Panel
+                "{59031a47-3f72-44a7-89c5-5595fe6b30ee}", // User Files
+                "{26ee0668-a00a-44d7-9371-beb064c98683}", // Control Panel (Category)
+                "{031e4825-7b94-4dc3-b131-e946b44c8dd5}", // Libraries
+                "{b4fb3f98-c1ea-428d-a78a-d1f5659cba93}", // Homegroup
+                "{018d5c66-4533-4307-9b53-224de2ed1fe6}", // OneDrive
+                "{b2b4a4d1-2754-4140-a2eb-9a76d9d7cdc6}", // Linux / WSL
+                "{f874310e-b6b7-47dc-bc84-b9e6b38f5903}", // Home / Quick Access
+                "{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}", // Gallery
+                "{2cc5ca98-6485-489a-920e-b3e88a6ccce3}", // Learn about this picture (Windows Spotlight)
+                "{11016101-e366-4d22-bc06-4ada335c892b}", // IE / Edge legacy namespace
+                "{98d99750-0b8a-4c59-9151-589053683d73}", // Cloud Storage / Backup
+                "{450d8fba-ad25-11d0-98a8-0800361b1103}", // My Documents
+                "{9343812e-1c37-4a49-a12e-4b2d810d956b}", // Search
+                "{679f85cb-0220-4080-b29b-5540cc05aab6}", // Quick Access
+                "{a0953c92-50dc-43bf-be83-3742fed03c9c}", // Video
+                "{1cf1260c-4dd0-4ebb-811f-33c572699fde}", // Music
+                "{374de290-123f-4565-9164-39c4925e467b}", // Downloads
+                "{3add1653-eb32-4cb0-bbd7-dfa0abb5acca}", // Pictures
+                "{088e3905-0323-4b02-9826-5d99428e115f}", // This PC Downloads
+                "{24ad3ad4-a569-4530-98e1-ab02f9417aa8}", // This PC Pictures
+                "{d3162b92-9365-467a-956b-92703aca08af}", // This PC Documents
+                "{f86fa3ab-70d2-4fc7-9c99-fcbf05467f3a}", // This PC Videos
+                "{3dfdf296-dbec-4fb4-81d1-6a3438bcf4de}", // This PC Music
+                "{b4bfcc3a-db2c-424c-b029-7fe99a87c641}", // This PC Desktop
+                "{0db7e03f-fc29-4dc6-9020-ff41b59e513a}", // 3D Objects
+                "{992cffa0-f557-101a-88ec-00dd010ccc48}"  // Network Connections
+            };
+        }
     }
 
     // 3. Load driver_baseline.json (optional with safe built-in defaults)

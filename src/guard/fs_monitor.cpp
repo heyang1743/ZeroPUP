@@ -17,8 +17,9 @@ bool isWatchedExtension(const std::wstring &path, bool driversOnly)
         return low.ends_with(L".sys");
     }
     return low.ends_with(L".exe") || low.ends_with(L".msi") || low.ends_with(L".dll")
-            || low.ends_with(L".sys") || low.ends_with(L".lnk") || low.ends_with(L".bat")
-            || low.ends_with(L".cmd") || low.ends_with(L".ps1") || low.ends_with(L".scr");
+            || low.ends_with(L".sys") || low.ends_with(L".lnk") || low.ends_with(L".url")
+            || low.ends_with(L".bat") || low.ends_with(L".cmd") || low.ends_with(L".ps1")
+            || low.ends_with(L".scr");
 }
 
 std::wstring getSystemDriversDir()
