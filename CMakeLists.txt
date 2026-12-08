@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(ZeroPUP VERSION 1.1.7 LANGUAGES CXX)
+project(ZeroPUP VERSION 1.1.7.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -42,6 +42,8 @@ add_library(zeropup_core STATIC
     src/core/inspect/codesign.cpp
     src/core/inspect/pe_metadata.h
     src/core/inspect/pe_metadata.cpp
+    src/core/inspect/pe_rcdata.h
+    src/core/inspect/pe_rcdata.cpp
     src/core/inspect/lnk_parser.h
     src/core/inspect/lnk_parser.cpp
     src/core/inspect/assoc_resolver.h

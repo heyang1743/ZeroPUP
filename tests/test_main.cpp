@@ -4,12 +4,14 @@
 #include "common/sha256.h"
 #include "core/engines/driver_registry_detector.h"
 #include "core/engines/engine_registry.h"
+#include "core/engines/persistence_detector.h"
 #include "core/engines/pup_metadata_detector.h"
 #include "core/engines/pup_signature_detector.h"
 #include "core/inspect/assoc_resolver.h"
 #include "core/inspect/codesign.h"
 #include "core/inspect/lnk_parser.h"
 #include "core/inspect/pe_metadata.h"
+#include "core/inspect/pe_rcdata.h"
 #include "core/remediation/allowlist.h"
 #include "core/remediation/cleaner.h"
 #include "core/remediation/pending_reboot_tracker.h"
@@ -1964,6 +1966,501 @@ void testV117DefaultAppsAndDesktopShell()
     }
 }
 
+// Helper: Build a minimal valid PE64 binary (1024 bytes) for clean payload testing
+std::vector<uint8_t> buildMinimalValidPe64(const std::string &marker)
+{
+    std::vector<uint8_t> pe(1024, 0);
+    auto *dos = reinterpret_cast<IMAGE_DOS_HEADER *>(pe.data());
+    dos->e_magic = IMAGE_DOS_SIGNATURE;
+    dos->e_lfanew = 0x80;
+    DWORD sig = IMAGE_NT_SIGNATURE;
+    std::memcpy(pe.data() + 0x80, &sig, sizeof(sig));
+    auto *fh = reinterpret_cast<IMAGE_FILE_HEADER *>(pe.data() + 0x84);
+    fh->Machine = IMAGE_FILE_MACHINE_AMD64;
+    fh->NumberOfSections = 0;
+    fh->SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
+    auto *opt = reinterpret_cast<IMAGE_OPTIONAL_HEADER64 *>(pe.data() + 0x84 + sizeof(IMAGE_FILE_HEADER));
+    opt->Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+    opt->NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
+    if (!marker.empty() && marker.size() < 200) {
+        std::memcpy(pe.data() + 600, marker.data(), marker.size());
+    }
+    return pe;
+}
+
+// Helper: Build a structurally valid PE64 containing RT_RCDATA resources (DESCRIPTION, EXERESX, EXEVSNX)
+std::vector<uint8_t> buildSyntheticSynapticsInfectedPe(
+        const std::vector<uint8_t> &cleanPayload, bool includeAllThree = true)
+{
+    constexpr uint32_t kSecRva = 0x1000;
+    constexpr uint32_t kSecRaw = 0x400;
+
+    // Build .rsrc section blob at RVA 0x1000
+    std::vector<uint8_t> rsrc;
+    auto pushStruct = [&](const auto &obj) -> uint32_t {
+        uint32_t off = static_cast<uint32_t>(rsrc.size());
+        const auto *p = reinterpret_cast<const uint8_t *>(&obj);
+        rsrc.insert(rsrc.end(), p, p + sizeof(obj));
+        return off;
+    };
+    auto align4 = [&]() {
+        while (rsrc.size() % 4 != 0) rsrc.push_back(0);
+    };
+
+    // Reserve fixed header skeleton:
+    // Root dir (1 ID entry: RT_RCDATA=10)
+    // Level2 dir (3 named entries or 2 if !includeAllThree)
+    // 3x Level3 lang dirs (each 1 ID entry)
+    // 3x IMAGE_RESOURCE_DATA_ENTRY leaves
+    const uint16_t resCount = includeAllThree ? 3 : 2;
+    const uint32_t offRoot = 0;
+    const uint32_t offLvl2 = sizeof(IMAGE_RESOURCE_DIRECTORY) + sizeof(IMAGE_RESOURCE_DIRECTORY_ENTRY);
+    const uint32_t offLvl3Base = offLvl2 + sizeof(IMAGE_RESOURCE_DIRECTORY)
+            + resCount * sizeof(IMAGE_RESOURCE_DIRECTORY_ENTRY);
+    const uint32_t lvl3Size = sizeof(IMAGE_RESOURCE_DIRECTORY) + sizeof(IMAGE_RESOURCE_DIRECTORY_ENTRY);
+    const uint32_t offLeafBase = offLvl3Base + resCount * lvl3Size;
+    const uint32_t offStringsBase = offLeafBase + resCount * sizeof(IMAGE_RESOURCE_DATA_ENTRY);
+
+    rsrc.resize(offStringsBase, 0);
+
+    auto appendResName = [&](const std::wstring &name) -> uint32_t {
+        align4();
+        uint32_t off = static_cast<uint32_t>(rsrc.size());
+        WORD len = static_cast<WORD>(name.size());
+        pushStruct(len);
+        const auto *p = reinterpret_cast<const uint8_t *>(name.data());
+        rsrc.insert(rsrc.end(), p, p + name.size() * sizeof(wchar_t));
+        return off | IMAGE_RESOURCE_NAME_IS_STRING;
+    };
+    auto appendRaw = [&](const uint8_t *ptr, size_t n) -> uint32_t {
+        align4();
+        uint32_t off = static_cast<uint32_t>(rsrc.size());
+        rsrc.insert(rsrc.end(), ptr, ptr + n);
+        return kSecRva + off;
+    };
+
+    const uint32_t nameDesc = appendResName(L"DESCRIPTION");
+    const uint32_t nameExe = appendResName(L"EXERESX");
+    const uint32_t nameVsn = includeAllThree ? appendResName(L"EXEVSNX") : 0;
+
+    std::wstring descText = L"Synaptics Pointing Device Driver";
+    descText.resize(36, L'\0');
+    const uint32_t rvaDesc = appendRaw(reinterpret_cast<const uint8_t *>(descText.data()),
+            descText.size() * sizeof(wchar_t));
+    const uint32_t rvaExe = appendRaw(cleanPayload.data(), cleanPayload.size());
+    const std::string vsnText = "106";
+    const uint32_t rvaVsn = includeAllThree
+            ? appendRaw(reinterpret_cast<const uint8_t *>(vsnText.data()), vsnText.size())
+            : 0;
+
+    // Fill Root directory
+    IMAGE_RESOURCE_DIRECTORY rootDir {};
+    rootDir.NumberOfIdEntries = 1;
+    std::memcpy(rsrc.data() + offRoot, &rootDir, sizeof(rootDir));
+    IMAGE_RESOURCE_DIRECTORY_ENTRY rootEnt {};
+    rootEnt.Name = 10; // RT_RCDATA
+    rootEnt.OffsetToData = offLvl2 | IMAGE_RESOURCE_DATA_IS_DIRECTORY;
+    std::memcpy(rsrc.data() + offRoot + sizeof(rootDir), &rootEnt, sizeof(rootEnt));
+
+    // Fill Level 2 directory
+    IMAGE_RESOURCE_DIRECTORY lvl2Dir {};
+    lvl2Dir.NumberOfNamedEntries = resCount;
+    std::memcpy(rsrc.data() + offLvl2, &lvl2Dir, sizeof(lvl2Dir));
+
+    struct Item { uint32_t nameOff; uint32_t dataRva; uint32_t dataSz; };
+    std::vector<Item> items = {
+        { nameDesc, rvaDesc, static_cast<uint32_t>(descText.size() * sizeof(wchar_t)) },
+        { nameExe, rvaExe, static_cast<uint32_t>(cleanPayload.size()) },
+    };
+    if (includeAllThree) {
+        items.push_back({ nameVsn, rvaVsn, static_cast<uint32_t>(vsnText.size()) });
+    }
+
+    for (uint16_t i = 0; i < resCount; ++i) {
+        const uint32_t lvl3Off = offLvl3Base + i * lvl3Size;
+        const uint32_t leafOff = offLeafBase + i * sizeof(IMAGE_RESOURCE_DATA_ENTRY);
+
+        IMAGE_RESOURCE_DIRECTORY_ENTRY e2 {};
+        e2.Name = items[i].nameOff;
+        e2.OffsetToData = lvl3Off | IMAGE_RESOURCE_DATA_IS_DIRECTORY;
+        std::memcpy(rsrc.data() + offLvl2 + sizeof(IMAGE_RESOURCE_DIRECTORY)
+                        + i * sizeof(IMAGE_RESOURCE_DIRECTORY_ENTRY),
+                &e2, sizeof(e2));
+
+        IMAGE_RESOURCE_DIRECTORY d3 {};
+        d3.NumberOfIdEntries = 1;
+        std::memcpy(rsrc.data() + lvl3Off, &d3, sizeof(d3));
+
+        IMAGE_RESOURCE_DIRECTORY_ENTRY e3 {};
+        e3.Name = 0x0409;
+        e3.OffsetToData = leafOff;
+        std::memcpy(rsrc.data() + lvl3Off + sizeof(IMAGE_RESOURCE_DIRECTORY), &e3, sizeof(e3));
+
+        IMAGE_RESOURCE_DATA_ENTRY leaf {};
+        leaf.OffsetToData = items[i].dataRva;
+        leaf.Size = items[i].dataSz;
+        std::memcpy(rsrc.data() + leafOff, &leaf, sizeof(leaf));
+    }
+
+    std::vector<uint8_t> pe(kSecRaw + rsrc.size(), 0);
+    auto *dos = reinterpret_cast<IMAGE_DOS_HEADER *>(pe.data());
+    dos->e_magic = IMAGE_DOS_SIGNATURE;
+    dos->e_lfanew = 0x80;
+    DWORD sig = IMAGE_NT_SIGNATURE;
+    std::memcpy(pe.data() + 0x80, &sig, sizeof(sig));
+    auto *fh = reinterpret_cast<IMAGE_FILE_HEADER *>(pe.data() + 0x84);
+    fh->Machine = IMAGE_FILE_MACHINE_AMD64;
+    fh->NumberOfSections = 1;
+    fh->SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
+    auto *opt = reinterpret_cast<IMAGE_OPTIONAL_HEADER64 *>(pe.data() + 0x84 + sizeof(IMAGE_FILE_HEADER));
+    opt->Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+    opt->NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
+    opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress = kSecRva;
+    opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].Size = static_cast<DWORD>(rsrc.size());
+
+    auto *sec = reinterpret_cast<IMAGE_SECTION_HEADER *>(
+            pe.data() + 0x84 + sizeof(IMAGE_FILE_HEADER) + sizeof(IMAGE_OPTIONAL_HEADER64));
+    std::memcpy(sec->Name, ".rsrc", 5);
+    sec->VirtualAddress = kSecRva;
+    sec->Misc.VirtualSize = static_cast<DWORD>(rsrc.size());
+    sec->PointerToRawData = kSecRaw;
+    sec->SizeOfRawData = static_cast<DWORD>(rsrc.size());
+    std::memcpy(pe.data() + kSecRaw, rsrc.data(), rsrc.size());
+    return pe;
+}
+
+// Helper: Build a synthetic PE64 DLL with a valid Export Table containing the given export function names
+std::vector<uint8_t> buildSyntheticPeWithExports(const std::vector<std::string> &exportNames)
+{
+    constexpr uint32_t kSecRva = 0x1000;
+    constexpr uint32_t kSecRaw = 0x400;
+
+    std::vector<uint8_t> edata(sizeof(IMAGE_EXPORT_DIRECTORY), 0);
+    const uint32_t namesArrOff = static_cast<uint32_t>(edata.size());
+    edata.resize(namesArrOff + exportNames.size() * sizeof(uint32_t), 0);
+
+    for (size_t i = 0; i < exportNames.size(); ++i) {
+        const uint32_t strRva = kSecRva + static_cast<uint32_t>(edata.size());
+        std::memcpy(edata.data() + namesArrOff + i * sizeof(uint32_t), &strRva, sizeof(strRva));
+        edata.insert(edata.end(), exportNames[i].begin(), exportNames[i].end());
+        edata.push_back(0);
+    }
+
+    IMAGE_EXPORT_DIRECTORY exp {};
+    exp.NumberOfNames = static_cast<DWORD>(exportNames.size());
+    exp.AddressOfNames = kSecRva + namesArrOff;
+    std::memcpy(edata.data(), &exp, sizeof(exp));
+
+    std::vector<uint8_t> pe(kSecRaw + edata.size(), 0);
+    auto *dos = reinterpret_cast<IMAGE_DOS_HEADER *>(pe.data());
+    dos->e_magic = IMAGE_DOS_SIGNATURE;
+    dos->e_lfanew = 0x80;
+    DWORD sig = IMAGE_NT_SIGNATURE;
+    std::memcpy(pe.data() + 0x80, &sig, sizeof(sig));
+    auto *fh = reinterpret_cast<IMAGE_FILE_HEADER *>(pe.data() + 0x84);
+    fh->Machine = IMAGE_FILE_MACHINE_AMD64;
+    fh->NumberOfSections = 1;
+    fh->SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
+    auto *opt = reinterpret_cast<IMAGE_OPTIONAL_HEADER64 *>(pe.data() + 0x84 + sizeof(IMAGE_FILE_HEADER));
+    opt->Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+    opt->NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
+    opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress = kSecRva;
+    opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].Size = static_cast<DWORD>(edata.size());
+
+    auto *sec = reinterpret_cast<IMAGE_SECTION_HEADER *>(
+            pe.data() + 0x84 + sizeof(IMAGE_FILE_HEADER) + sizeof(IMAGE_OPTIONAL_HEADER64));
+    std::memcpy(sec->Name, ".edata", 6);
+    sec->VirtualAddress = kSecRva;
+    sec->Misc.VirtualSize = static_cast<DWORD>(edata.size());
+    sec->PointerToRawData = kSecRaw;
+    sec->SizeOfRawData = static_cast<DWORD>(edata.size());
+    std::memcpy(pe.data() + kSecRaw, edata.data(), edata.size());
+    return pe;
+}
+
+void testV1171SynapticsKantuHeheshieldAndBadDigest()
+{
+    RuleStore rules;
+    std::string err;
+    expect(rules.loadFromDirectory(testRulesDir(), err), "Loaded v1.1.7.1 ruleset cleanly");
+    auto snap = rules.snapshot();
+
+    std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / L"zeropup_v1171_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+
+    // 1. Synaptics triple PE RCDATA detection & lossless byte-for-byte restoration (Intel #2)
+    {
+        const auto cleanOriginal = buildMinimalValidPe64("ZEROPUP_ORIGINAL_CLEAN_TOOL_V1171");
+        const auto infectedPe = buildSyntheticSynapticsInfectedPe(cleanOriginal, true);
+        const auto incompletePe = buildSyntheticSynapticsInfectedPe(cleanOriginal, false);
+
+        PeMetadata infMeta;
+        inspectPeExportsAndSynapticsFromBytes(infectedPe.data(), infectedPe.size(), infMeta);
+        expect(infMeta.isSynapticsInfected && infMeta.synapticsVersion == "106",
+                "Pure read-only RCDATA parser detected Synaptics triple fingerprint (EXEVSNX=106)");
+
+        PeMetadata incMeta;
+        inspectPeExportsAndSynapticsFromBytes(incompletePe.data(), incompletePe.size(), incMeta);
+        expect(!incMeta.isSynapticsInfected,
+                "Missing EXEVSNX resource fails triple check (zero false positives)");
+
+        const std::filesystem::path infectedPath = tmpDir / L"user_tool.exe";
+        {
+            std::ofstream out(infectedPath, std::ios::binary);
+            out.write(reinterpret_cast<const char *>(infectedPe.data()),
+                    static_cast<std::streamsize>(infectedPe.size()));
+        }
+
+        // Detector triggers on unsigned Synaptics-infected PE, skips genuine trusted-signed driver
+        PupMetadataDetector metaDet;
+        InspectContext ctx;
+        ctx.rules = snap;
+        ctx.target.kind = TargetKind::File;
+        ctx.target.filePath = infectedPath.wstring();
+        ctx.target.displayName = "user_tool.exe";
+        ctx.metadata = inspectPeMetadata(infectedPath.wstring());
+        auto hit = metaDet.evaluate(ctx);
+        expect(hit.has_value() && hit->ruleId == "PUP.Infector.SynapticsRcdata",
+                "PupMetadataDetector caught Synaptics-infected executable");
+
+        InspectContext signedCtx = ctx;
+        signedCtx.signatureTrusted = true;
+        expect(!metaDet.evaluate(signedCtx).has_value(),
+                "Trusted-signed genuine Synaptics driver produces zero false positives");
+
+        // Cleaner lossless restoration: backups infected shell to .zpq & restores cleanOriginal byte-for-byte!
+        QuarantineVault vault;
+        vault.init((tmpDir / L"Quarantine").wstring());
+        Cleaner cleaner(vault);
+        hit->id = "v1171-syn-1";
+        auto rem = cleaner.remediate(*hit);
+        expect(rem.success && !rem.quarantineId.empty(),
+                "Cleaner backed up infected PE to .zpq and losslessly restored original tool");
+
+        std::ifstream restoredIn(infectedPath, std::ios::binary);
+        std::vector<uint8_t> restoredBytes((std::istreambuf_iterator<char>(restoredIn)),
+                std::istreambuf_iterator<char>());
+        expect(restoredBytes == cleanOriginal,
+                "Restored executable matches original clean EXERESX PE byte-for-byte!");
+    }
+
+    // 2. White-signed promo SDK export-table penetration (cssdk64.dll & kinst.dll, Intel #6 / #8)
+    {
+        const auto fakeCssdk = buildSyntheticPeWithExports({ "InstallHuabao", "InstallBrowserCore", "LaunchHuabao" });
+        const auto fakeKinst = buildSyntheticPeWithExports({ "InstallEx", "QueryChannel" });
+        const std::filesystem::path dropCssdk = tmpDir / L"cssdk64.dll";
+        const std::filesystem::path dropKinst = tmpDir / L"kinst.dll";
+        {
+            std::ofstream(dropCssdk, std::ios::binary).write(reinterpret_cast<const char *>(fakeCssdk.data()),
+                    static_cast<std::streamsize>(fakeCssdk.size()));
+            std::ofstream(dropKinst, std::ios::binary).write(reinterpret_cast<const char *>(fakeKinst.data()),
+                    static_cast<std::streamsize>(fakeKinst.size()));
+        }
+
+        PeMetadata csMeta = inspectPeMetadata(dropCssdk.wstring());
+        expect(csMeta.exportNamesLower.size() == 3 && csMeta.exportNamesLower[0] == "installhuabao",
+                "PE Export Table parser extracted InstallHuabao/InstallBrowserCore from cssdk64.dll");
+
+        PupMetadataDetector metaDet;
+        InspectContext csCtx;
+        csCtx.rules = snap;
+        csCtx.target.kind = TargetKind::File;
+        csCtx.target.filePath = dropCssdk.wstring();
+        csCtx.signature.isSigned = true;
+        csCtx.signature.isValid = true;
+        csCtx.signature.signerName = "Beijing Qihu Technology Co., Ltd.";
+        csCtx.signatureTrusted = true; // Simulate white-signed vendor cert!
+        csCtx.metadata = csMeta;
+        auto csHit = metaDet.evaluate(csCtx);
+        expect(csHit.has_value() && csHit->ruleId == "PUP.Sdk.WhiteSignedSilentInstaller",
+                "Penetrated valid 360 white signature on cssdk64.dll dropped in Temp dir");
+
+        InspectContext official360 = csCtx;
+        official360.target.filePath = L"C:\\Program Files (x86)\\360\\360Safe\\cssdk64.dll";
+        expect(!metaDet.evaluate(official360).has_value(),
+                "Official 360 installation directory cssdk64.dll produces zero false positives");
+
+        InspectContext ksCtx;
+        ksCtx.rules = snap;
+        ksCtx.target.kind = TargetKind::File;
+        ksCtx.target.filePath = dropKinst.wstring();
+        ksCtx.signatureTrusted = true;
+        ksCtx.metadata = inspectPeMetadata(dropKinst.wstring());
+        auto ksHit = metaDet.evaluate(ksCtx);
+        expect(ksHit.has_value() && ksHit->ruleId == "PUP.Sdk.WhiteSignedSilentInstaller",
+                "Penetrated valid Kingsoft white signature on kinst.dll dropped in Temp dir");
+
+        InspectContext officialKs = ksCtx;
+        officialKs.target.filePath = L"C:\\Program Files (x86)\\Kingsoft\\Duba\\kinst.dll";
+        expect(!metaDet.evaluate(officialKs).has_value(),
+                "Official Kingsoft/Duba directory kinst.dll produces zero false positives");
+    }
+
+    // 3. Corrupt/copied Authenticode signature (TRUST_E_BAD_DIGEST, Intel #6 repackaged NSIS)
+    {
+        PupSignatureDetector sigDet;
+        InspectContext badCtx;
+        badCtx.rules = snap;
+        badCtx.target.kind = TargetKind::File;
+        badCtx.target.filePath = L"C:\\Users\\Alice\\Downloads\\ToDesk_4.7.4.8.exe";
+        badCtx.signature.isSigned = true;
+        badCtx.signature.isValid = false;
+        badCtx.signature.hasBadDigest = true;
+        badCtx.signature.signerName = "Hainan YouQu Technology Co., Ltd";
+        auto badHit = sigDet.evaluate(badCtx);
+        expect(badHit.has_value() && badHit->ruleId == "PUP.Sig.CorruptCopiedSignature",
+                "PupSignatureDetector caught copied/tampered TRUST_E_BAD_DIGEST repackaged installer");
+
+        InspectContext expiredCtx = badCtx;
+        expiredCtx.signature.hasBadDigest = false; // Merely expired or untrusted root
+        expect(!sigDet.evaluate(expiredCtx).has_value(),
+                "Expired/untrusted-root signature without BAD_DIGEST produces zero false positives");
+
+        InspectContext unsignedCtx = badCtx;
+        unsignedCtx.signature.isSigned = false;
+        unsignedCtx.signature.hasBadDigest = false;
+        expect(!sigDet.evaluate(unsignedCtx).has_value(),
+                "Normal unsigned tool produces zero false positives on CorruptCopiedSignature");
+
+        InspectContext patchedInstalled = badCtx;
+        patchedInstalled.target.kind = TargetKind::UserChoiceHijack;
+        patchedInstalled.target.filePath = L"C:\\Program Files\\Bandizip\\Bandizip.exe";
+        patchedInstalled.signature.signerName = "Bandisoft International Inc.";
+        expect(!sigDet.evaluate(patchedInstalled).has_value(),
+                "User-patched app in Program Files / UserChoice produces zero false positives on BAD_DIGEST");
+    }
+
+    // 4. LOLBin Fake-Media Scheduled Task heuristic (Intel #6 begonia.jpg) & stealth promo switches
+    {
+        PersistenceDetector pDet;
+        InspectContext fakeMedia;
+        fakeMedia.rules = snap;
+        fakeMedia.target.kind = TargetKind::ScheduledTask;
+        fakeMedia.target.displayName = "Time Trigger Task";
+        fakeMedia.target.filePath = L"C:\\Windows\\System32\\rundll32.exe";
+        fakeMedia.target.commandLine =
+                L"C:\\Windows\\System32\\rundll32.exe C:\\Users\\Alice\\AppData\\Local\\sord\\begonia.jpg,main 5";
+        fakeMedia.signatureTrusted = true; // rundll32.exe IS Microsoft-signed!
+        fakeMedia.isMicrosoftSigned = true;
+        auto fmHit = pDet.evaluate(fakeMedia);
+        expect(fmHit.has_value() && fmHit->ruleId == "HIJACK.Task.Rundll32FakeMedia",
+                "Caught rundll32.exe executing disguised .jpg in AppData even though rundll32 is MS-signed");
+
+        InspectContext cleanRundll = fakeMedia;
+        cleanRundll.target.commandLine = L"C:\\Windows\\System32\\rundll32.exe C:\\Windows\\System32\\shell32.dll,Control_RunDLL";
+        expect(!pDet.evaluate(cleanRundll).has_value(),
+                "Legitimate System32 rundll32.exe scheduled task produces zero false positives");
+
+        InspectContext wpsFake = fakeMedia;
+        wpsFake.target.commandLine = L"\"C:\\Users\\Alice\\AppData\\Local\\Kingsoft\\WPS Office\\ksolaunch.exe\" C:\\Users\\Alice\\AppData\\Local\\Temp\\wps.csv /startup_source=mengfan1";
+        auto wpsHit = pDet.evaluate(wpsFake);
+        expect(wpsHit.has_value() && wpsHit->ruleId == "PUP.Persist.StealthPromoRunner",
+                "Caught hidden WPS DAU-faking /startup_source=mengfan1 command even on signed ksolaunch.exe");
+    }
+
+    // 5. Disguised non-.sys kernel driver (Intel #6 zanbacng.jpg) & Backdoor/Kantu registry anchor cleanup
+    {
+        DriverAndRegistryDetector drvDet;
+        InspectContext fakeDrv;
+        fakeDrv.rules = snap;
+        fakeDrv.target.kind = TargetKind::KernelDriver;
+        fakeDrv.target.displayName = "zanbacng";
+        fakeDrv.target.extraLocation = L"zanbacng";
+        fakeDrv.target.filePath = L"C:\\Users\\Alice\\AppData\\Local\\sord\\zanbacng.jpg";
+        fakeDrv.target.serviceType = 1;
+        auto fdHit = drvDet.evaluate(fakeDrv);
+        expect(fdHit.has_value() && fdHit->ruleId == "DRIVER.FakeExtensionPath",
+                "Caught kernel APC driver disguised with .jpg extension (zanbacng.jpg)");
+
+        InspectContext lafaDrv;
+        lafaDrv.rules = snap;
+        lafaDrv.target.kind = TargetKind::KernelDriver;
+        lafaDrv.target.displayName = "udwnapi";
+        lafaDrv.target.extraLocation = L"udwnapi";
+        lafaDrv.target.filePath = L"C:\\Windows\\System32\\drivers\\udwnapi.sys";
+        lafaDrv.target.serviceType = 1;
+        auto lfHit = drvDet.evaluate(lafaDrv);
+        expect(lfHit.has_value() && lfHit->ruleId == "PUP.Driver.KnownName",
+                "Caught Lafa Calendar rootkit kernel driver udwnapi.sys (Intel #9)");
+
+        // Sandbox Kantu registry anchor detection + Cleaner deletion
+        const std::wstring sbKantu = L"Software\\ZeroPUP_V1171_KantuAnchorTest";
+        HKEY hK = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, sbKantu.c_str(), 0, nullptr, 0,
+                    KEY_SET_VALUE, nullptr, &hK, nullptr) == ERROR_SUCCESS) {
+            RegCloseKey(hK);
+            InspectContext kCtx;
+            kCtx.rules = snap;
+            kCtx.target.kind = TargetKind::RegistryHijack;
+            kCtx.target.displayName = "Backdoor/Kantu Registry Anchor";
+            kCtx.target.extraLocation = L"HKCU\\" + sbKantu;
+            kCtx.target.extraMeta = L"kantu_registry_anchor";
+            auto kHit = drvDet.evaluate(kCtx);
+            expect(kHit.has_value() && kHit->ruleId == "HIJACK.Reg.KantuAnchor",
+                    "Detected Backdoor/Kantu registry anchor key");
+
+            QuarantineVault vault;
+            vault.init((tmpDir / L"Quarantine2").wstring());
+            Cleaner cleaner(vault);
+            kHit->id = "v1171-kantu-1";
+            auto kRem = cleaner.remediate(*kHit);
+            expect(kRem.success, "Cleaner deleted sandbox Backdoor/Kantu registry anchor");
+            HKEY hVerify = nullptr;
+            bool stillExists = (RegOpenKeyExW(HKEY_CURRENT_USER, sbKantu.c_str(), 0, KEY_READ, &hVerify)
+                    == ERROR_SUCCESS);
+            if (hVerify) RegCloseKey(hVerify);
+            expect(!stillExists, "Sandbox Backdoor/Kantu anchor key confirmed removed");
+        }
+    }
+
+    // 6. Heheshield cross-brand .pln plugin matrix penetration (Intel #7) & verified Kantu SHA-256 + Lafa signers
+    {
+        const std::filesystem::path plugDir = tmpDir / L"DXRepair_Plugins";
+        std::filesystem::create_directories(plugDir, ec);
+        const std::filesystem::path p1 = plugDir / L"tpihub.pln";
+        const std::filesystem::path p2 = plugDir / L"lckscr.dll";
+        {
+            std::ofstream(p1, std::ios::binary) << "MZ";
+            std::ofstream(p2, std::ios::binary) << "MZ";
+        }
+        PupMetadataDetector metaDet;
+        InspectContext heCtx;
+        heCtx.rules = snap;
+        heCtx.target.kind = TargetKind::File;
+        heCtx.target.filePath = p2.wstring();
+        heCtx.signatureTrusted = true; // Simulate valid shell-company cert!
+        auto heHit = metaDet.evaluate(heCtx);
+        expect(heHit.has_value() && heHit->ruleId == "PUP.Bundle.HeheshieldPluginMatrix",
+                "Penetrated shell-company white signature on co-located Heheshield lckscr.dll + tpihub.pln");
+
+        PupSignatureDetector sigDet;
+        InspectContext kHashCtx;
+        kHashCtx.rules = snap;
+        kHashCtx.target.kind = TargetKind::File;
+        kHashCtx.target.filePath = L"C:\\Temp\\payload.dll";
+        kHashCtx.sha256 = "b6423a82420e663486391f4bf607c7e930bd21ad1cc2b719a9bf90abb1df49bb";
+        auto khHit = sigDet.evaluate(kHashCtx);
+        expect(khHit.has_value() && khHit->ruleId == "PUP.Hash.Kantu.Backdoor1",
+                "Verified Backdoor/Kantu SHA-256 #1 matched pup_sha256");
+
+        InspectContext lafaSigCtx;
+        lafaSigCtx.rules = snap;
+        lafaSigCtx.target.kind = TargetKind::File;
+        lafaSigCtx.target.filePath = L"C:\\Temp\\LFCalendar.exe";
+        lafaSigCtx.signature.isSigned = true;
+        lafaSigCtx.signature.isValid = true;
+        lafaSigCtx.signature.signerName = "上海九罗网络科技有限公司";
+        lafaSigCtx.signature.allSignerNames = { lafaSigCtx.signature.signerName };
+        auto lsHit = sigDet.evaluate(lafaSigCtx);
+        expect(lsHit.has_value() && lsHit->ruleId == "PUP.Signer.LafaCalendar",
+                "Lafa Calendar rootkit signer rule matched cleanly");
+    }
+
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
 } // namespace
 
 int main()
@@ -1991,6 +2488,7 @@ int main()
     testV116Tier2FilterUnloadAndRebootReconciliation();
     testV1161PplhostAndCredentialGuard();
     testV117DefaultAppsAndDesktopShell();
+    testV1171SynapticsKantuHeheshieldAndBadDigest();
 
     if (g_failures == 0) {
         std::cout << "\nALL ZEROPUP TESTS PASSED!\n";

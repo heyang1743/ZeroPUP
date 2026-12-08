@@ -524,7 +524,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int)
                 const bool selfDef = res.get("self_defense_enabled").asBool(true);
                 SelfDefense::setProcessProtected(selfDef);
                 w->set_connected(true);
-                w->set_app_version(slint::SharedString(res.get("version").asString("1.1.7")));
+                w->set_app_version(slint::SharedString(res.get("version").asString("1.1.7.1")));
                 const int ring0Count = res.get("ring0_resistance_count").asInt(0);
                 const std::string recSummary = res.get("last_reboot_reconcile_summary").asString();
                 if (!recSummary.empty() && *shownReconcileSummary != recSummary) {

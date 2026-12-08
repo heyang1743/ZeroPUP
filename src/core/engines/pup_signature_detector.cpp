@@ -35,6 +35,50 @@ std::optional<DetectionHit> PupSignatureDetector::evaluate(const InspectContext 
         }
     }
 
+    // 1.5. Corrupt / Copied Authenticode digest (TRUST_E_BAD_DIGEST — e.g. trojanized repackaged NSIS installer)
+    // Scoped strictly to drop/installer locations & persistence/drivers so user-patched apps installed in Program Files
+    // (or their UserChoice/DesktopShell associations) never false-positive!
+    if (ctx.signature.isSigned && ctx.signature.hasBadDigest && !ctx.signature.isValid
+            && !isUnderWindowsSystemDir(ctx.target.filePath)
+            && ctx.target.kind != TargetKind::UserChoiceHijack
+            && ctx.target.kind != TargetKind::DesktopShellHijack) {
+        const std::string pLow = toLowerAscii(wideToUtf8(ctx.target.filePath));
+        const bool isPersistentOrDriver = (ctx.target.kind == TargetKind::KernelDriver
+                || ctx.target.kind == TargetKind::MinifilterDriver
+                || ctx.target.kind == TargetKind::WindowsService
+                || ctx.target.kind == TargetKind::ScheduledTask
+                || ctx.target.kind == TargetKind::RegistryRun);
+        const bool inDropDir = (pLow.find("\\downloads\\") != std::string::npos
+                || pLow.find("\\temp\\") != std::string::npos
+                || pLow.find("\\tmp\\") != std::string::npos
+                || pLow.find("\\desktop\\") != std::string::npos
+                || pLow.find("\\users\\public\\") != std::string::npos
+                || pLow.find("\\$pluginsdir\\") != std::string::npos);
+        if (isPersistentOrDriver || inDropDir) {
+            DetectionHit hit;
+            hit.targetKind = ctx.target.kind;
+            hit.ruleId = "PUP.Sig.CorruptCopiedSignature";
+            hit.ruleName = "Corrupt or Copied Digital Signature (TRUST_E_BAD_DIGEST)";
+            hit.engineName = name();
+            hit.category = "downloader";
+            hit.severity = Severity::High;
+            hit.displayName = !ctx.target.displayName.empty()
+                    ? ctx.target.displayName
+                    : wideToUtf8(std::filesystem::path(ctx.target.filePath).filename().wstring());
+            hit.filePath = ctx.target.filePath;
+            hit.location = ctx.target.extraLocation;
+            hit.valueName = ctx.target.extraValueName;
+            hit.signerName = ctx.signature.signerName;
+            hit.signatureValid = false;
+            hit.sha256 = ctx.sha256;
+            hit.pid = ctx.target.pid;
+            hit.evidence = "Embedded Authenticode signature digest mismatch (TRUST_E_BAD_DIGEST; claimed signer: \""
+                    + (ctx.signature.signerName.empty() ? "Unknown" : ctx.signature.signerName)
+                    + "\") — strong indicator of tampered or stolen-certificate repackaged installer (Intel #6).";
+            return hit;
+        }
+    }
+
     // 2. Match primary AND all nested Authenticode signers against known PUP signers
     std::vector<std::string> candidates = ctx.signature.allSignerNames;
     if (candidates.empty() && !ctx.signature.signerName.empty()) {

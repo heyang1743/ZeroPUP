@@ -1,6 +1,7 @@
 #include "core/engines/persistence_detector.h"
 #include "common/paths.h"
 
+#include <cstring>
 #include <filesystem>
 
 namespace zeropup {
@@ -73,12 +74,89 @@ std::optional<DetectionHit> PersistenceDetector::evaluate(const InspectContext &
     if (ctx.target.kind == TargetKind::RegistryRun
             || ctx.target.kind == TargetKind::ScheduledTask
             || ctx.target.kind == TargetKind::WindowsService) {
-        if (ctx.signatureTrusted) {
-            return std::nullopt;
-        }
         const std::string nameLower = toLowerAscii(ctx.target.displayName);
         const std::string cmdLower = toLowerAscii(wideToUtf8(ctx.target.commandLine));
         const std::string locLower = toLowerAscii(wideToUtf8(ctx.target.extraLocation));
+
+        // 3a. LOLBin Fake-Media Heuristic (Intel #6 — runs BEFORE signatureTrusted because rundll32/regsvr32 are MS-signed!)
+        if ((ctx.target.kind == TargetKind::ScheduledTask || ctx.target.kind == TargetKind::RegistryRun)
+                && (cmdLower.find("rundll32") != std::string::npos || cmdLower.find("regsvr32") != std::string::npos)) {
+            static constexpr const char *kDropDirs[] = {
+                "\\appdata\\", "\\programdata\\", "\\temp\\", "\\tmp\\", "\\users\\public\\"
+            };
+            static constexpr const char *kFakeMediaExts[] = {
+                ".jpg", ".jpeg", ".png", ".bmp", ".gif", ".dat", ".tmp"
+            };
+            bool hasDropDir = false;
+            for (const char *d : kDropDirs) {
+                if (cmdLower.find(d) != std::string::npos) {
+                    hasDropDir = true;
+                    break;
+                }
+            }
+            if (hasDropDir) {
+                std::string matchedExt;
+                for (const char *ext : kFakeMediaExts) {
+                    size_t pos = cmdLower.find(ext);
+                    while (pos != std::string::npos) {
+                        size_t after = pos + std::strlen(ext);
+                        if (after == cmdLower.size() || cmdLower[after] == ',' || cmdLower[after] == ' '
+                                || cmdLower[after] == '"' || cmdLower[after] == '\'' || cmdLower[after] == '\t') {
+                            matchedExt = ext;
+                            break;
+                        }
+                        pos = cmdLower.find(ext, after);
+                    }
+                    if (!matchedExt.empty()) break;
+                }
+                if (!matchedExt.empty()) {
+                    DetectionHit hit;
+                    hit.targetKind = ctx.target.kind;
+                    hit.ruleId = "HIJACK.Task.Rundll32FakeMedia";
+                    hit.ruleName = "LOLBin Persistence Executing Disguised Media/Data File";
+                    hit.engineName = name();
+                    hit.category = "persistence";
+                    hit.severity = Severity::High;
+                    hit.displayName = ctx.target.displayName;
+                    hit.filePath = ctx.target.filePath;
+                    hit.location = ctx.target.extraLocation;
+                    hit.valueName = ctx.target.extraValueName;
+                    hit.signerName = ctx.signature.signerName;
+                    hit.signatureValid = ctx.signature.isValid;
+                    hit.sha256 = ctx.sha256;
+                    hit.evidence = "Scheduled task / startup invokes rundll32/regsvr32 on disguised '"
+                            + matchedExt + "' file in user/temp directory (Backdoor/Kantu LOLBin pattern, Intel #6): "
+                            + wideToUtf8(ctx.target.commandLine);
+                    return hit;
+                }
+            }
+        }
+
+        // 3b. White-signed stealth promo command-line traps (hidden WPS DAU faking / Heheshield silent runner)
+        if (cmdLower.find("/startup_source=mengfan1") != std::string::npos
+                || cmdLower.find("--dll runext.pln") != std::string::npos) {
+            DetectionHit hit;
+            hit.targetKind = ctx.target.kind;
+            hit.ruleId = "PUP.Persist.StealthPromoRunner";
+            hit.ruleName = "Stealth Traffic-Faking / Silent Promo Runner Persistence";
+            hit.engineName = name();
+            hit.category = "persistence";
+            hit.severity = Severity::High;
+            hit.displayName = ctx.target.displayName;
+            hit.filePath = ctx.target.filePath;
+            hit.location = ctx.target.extraLocation;
+            hit.valueName = ctx.target.extraValueName;
+            hit.signerName = ctx.signature.signerName;
+            hit.signatureValid = ctx.signature.isValid;
+            hit.sha256 = ctx.sha256;
+            hit.evidence = "Persistence command matches verified hidden promo/DAU-faking switch (Intel #6/#7): "
+                    + wideToUtf8(ctx.target.commandLine);
+            return hit;
+        }
+
+        if (ctx.signatureTrusted) {
+            return std::nullopt;
+        }
 
         for (const auto &rule : ctx.rules.persistencePatterns) {
             std::string matched;

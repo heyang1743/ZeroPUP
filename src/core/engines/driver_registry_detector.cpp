@@ -220,6 +220,24 @@ std::optional<DetectionHit> DriverAndRegistryDetector::evaluate(const InspectCon
     // 3. Kernel Driver & Minifilter Driver specific heuristics
     // -------------------------------------------------------------------------
     if (kind == TargetKind::KernelDriver || kind == TargetKind::MinifilterDriver) {
+        // 3.0. Disguised non-.sys extension on Kernel/FS Driver (Intel #6 zanbacng.jpg APC driver bypass)
+        if (!ctx.isMicrosoftSigned && (ctx.target.serviceType == 1 || ctx.target.serviceType == 2)) {
+            const std::string rawCmdLow = toLowerAscii(wideToUtf8(ctx.target.commandLine));
+            const std::string drvCheck = !pathLower.empty() ? pathLower : rawCmdLow;
+            static constexpr const char *kFakeDrvExts[] = {
+                ".jpg", ".jpeg", ".png", ".bmp", ".gif", ".dat", ".tmp", ".txt"
+            };
+            for (const char *ext : kFakeDrvExts) {
+                if (drvCheck.ends_with(ext)) {
+                    return makeHit(ctx, "DRIVER.FakeExtensionPath",
+                            "Kernel Driver Disguised with Non-.sys Media/Data Extension", "driver", Severity::High,
+                            "Kernel/FS driver service '" + svcNameLower + "' ImagePath ends with disguised extension '"
+                                    + ext + "' (" + wideToUtf8(ctx.target.filePath.empty() ? ctx.target.commandLine : ctx.target.filePath)
+                                    + ") — matches Backdoor/Kantu zanbacng.jpg kernel APC driver pattern (Intel #6).");
+                }
+            }
+        }
+
         // 3a. Known PUP kernel driver signer (inspect primary AND nested signers to defeat WHQL wrapping)
         for (const auto &signer : allSigners) {
             const std::string sLow = toLowerAscii(signer);
@@ -409,6 +427,14 @@ std::optional<DetectionHit> DriverAndRegistryDetector::evaluate(const InspectCon
                                 + wideToUtf8(ctx.target.filePath));
             }
             return std::nullopt;
+        }
+
+        const std::string regMetaLow = toLowerAscii(wideToUtf8(ctx.target.extraMeta));
+        if (regMetaLow == "kantu_registry_anchor") {
+            return makeHit(ctx, "HIJACK.Reg.KantuAnchor",
+                    "Backdoor/Kantu Machine Fingerprint Registry Anchor", "persistence", Severity::High,
+                    "Detected Backdoor/Kantu registry anchor key at " + wideToUtf8(ctx.target.extraLocation)
+                            + " (Intel #6).");
         }
         return std::nullopt;
     }

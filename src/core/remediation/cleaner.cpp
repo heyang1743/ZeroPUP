@@ -3,6 +3,7 @@
 #include "common/paths.h"
 #include "core/inspect/codesign.h"
 #include "core/inspect/lnk_parser.h"
+#include "core/inspect/pe_rcdata.h"
 
 #include <windows.h>
 #include <aclapi.h>
@@ -15,6 +16,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <fstream>
 #include <unordered_set>
 
 namespace zeropup {
@@ -955,6 +957,78 @@ RemediationResult Cleaner::remediate(const DetectionHit &hit)
         return res;
     }
 
+    // 1.5. Synaptics PE RCDATA file-infector lossless restoration (Intel #2):
+    // Backup infected PE to .zpq vault -> extract validated clean PE from RT_RCDATA\EXERESX -> atomically overwrite!
+    if (hit.ruleId == "PUP.Infector.SynapticsRcdata" && !hit.filePath.empty()) {
+        freezeAndTerminateProcessGroup(hit.filePath, hit.pid);
+        Sleep(80);
+
+        std::vector<uint8_t> cleanPe;
+        std::string extErr;
+        if (!extractSynapticsCleanPayload(hit.filePath, cleanPe, extErr)) {
+            res.success = false;
+            res.summary = "Synaptics lossless extraction aborted (safety check failed): " + extErr;
+            return res;
+        }
+
+        std::string snapErr;
+        if (auto snap = m_vault.quarantineFileCopySnapshot(hit, snapErr)) {
+            res.quarantineId = snap->id;
+        }
+
+        const std::wstring tmpPath = hit.filePath + L".zeropup_restored.tmp";
+        {
+            std::ofstream out(std::filesystem::path(tmpPath), std::ios::binary | std::ios::trunc);
+            if (!out) {
+                res.success = false;
+                res.summary = "Failed to create temporary restored executable alongside infected file.";
+                return res;
+            }
+            out.write(reinterpret_cast<const char *>(cleanPe.data()),
+                    static_cast<std::streamsize>(cleanPe.size()));
+            out.flush();
+            if (!out) {
+                std::error_code rmEc;
+                std::filesystem::remove(tmpPath, rmEc);
+                res.success = false;
+                res.summary = "Failed writing extracted clean PE payload to disk.";
+                return res;
+            }
+        }
+
+        SetFileAttributesW(hit.filePath.c_str(), FILE_ATTRIBUTE_NORMAL);
+        BOOL replaced = MoveFileExW(tmpPath.c_str(), hit.filePath.c_str(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        if (!replaced && unlockFileOwnershipForQuarantine(hit.filePath)) {
+            replaced = MoveFileExW(tmpPath.c_str(), hit.filePath.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        }
+        if (replaced) {
+            res.success = true;
+            res.summary = "Losslessly restored clean original executable ("
+                    + std::to_string(cleanPe.size())
+                    + " bytes from EXERESX); infected shell backed up to Quarantine.";
+            logInfo("Cleaner", "Losslessly restored Synaptics-infected PE: " + wideToUtf8(hit.filePath));
+            return res;
+        }
+
+        // File locked in memory -> queue boot-time atomic replacement
+        if (MoveFileExW(tmpPath.c_str(), hit.filePath.c_str(),
+                    MOVEFILE_DELAY_UNTIL_REBOOT | MOVEFILE_REPLACE_EXISTING)) {
+            res.success = true;
+            res.rebootRequired = true;
+            res.summary = "Infected PE locked in memory — queued atomic lossless restoration on next reboot.";
+            return res;
+        }
+
+        std::error_code rmEc;
+        std::filesystem::remove(tmpPath, rmEc);
+        res.success = false;
+        res.summary = "Failed to atomically replace Synaptics-infected PE (error "
+                + std::to_string(GetLastError()) + ").";
+        return res;
+    }
+
     std::string notes;
 
     // 2. Tier 1: Freeze related PUP process group (NtSuspendProcess) -> batch terminate
@@ -1070,12 +1144,18 @@ RemediationResult Cleaner::remediate(const DetectionHit &hit)
                     persistenceRemoved = ok1;
                     notes += persistenceRemoved ? "Cleared AppInit_DLLs & disabled LoadAppInit_DLLs. "
                                                 : "Failed to clear AppInit_DLLs. ";
+                } else if (hit.ruleId == "HIJACK.Reg.KantuAnchor" || hit.valueName.empty()) {
+                    RegCloseKey(hKey);
+                    hKey = nullptr;
+                    persistenceRemoved = (RegDeleteTreeW(root, subKey.c_str()) == ERROR_SUCCESS);
+                    notes += persistenceRemoved ? "Deleted rogue backdoor registry anchor key. "
+                                                : "Failed to delete backdoor registry key. ";
                 } else {
                     persistenceRemoved = RegDeleteValueW(hKey, hit.valueName.c_str()) == ERROR_SUCCESS;
                     notes += persistenceRemoved ? "Deleted rogue registry hijack value. "
                                                 : "Failed to delete registry value. ";
                 }
-                RegCloseKey(hKey);
+                if (hKey) RegCloseKey(hKey);
             }
         }
     } else if (hit.targetKind == TargetKind::ComHijack) {

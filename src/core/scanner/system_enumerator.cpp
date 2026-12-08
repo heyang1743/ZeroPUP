@@ -1241,8 +1241,80 @@ void enumRunningProcesses(std::vector<ScanTarget> &out)
 bool isScannableExtension(const std::wstring &extLower)
 {
     return extLower == L".exe" || extLower == L".dll" || extLower == L".msi"
-            || extLower == L".lnk" || extLower == L".url" || extLower == L".bat"
-            || extLower == L".cmd" || extLower == L".ps1" || extLower == L".scr";
+            || extLower == L".lnk" || extLower == L".url" || extLower == L".pln"
+            || extLower == L".bat" || extLower == L".cmd" || extLower == L".ps1"
+            || extLower == L".scr";
+}
+
+void enumKnownBackdoorAnchors(std::vector<ScanTarget> &out)
+{
+    std::error_code ec;
+
+    // 1. Synaptics PE file-infector mother binary under C:\ProgramData\Synaptics\Synaptics.exe (Intel #2)
+    std::wstring progData = expandEnvVars(L"%ProgramData%");
+    if (progData.empty() || progData == L"%ProgramData%") progData = L"C:\\ProgramData";
+    std::filesystem::path synExe = std::filesystem::path(progData) / L"Synaptics" / L"Synaptics.exe";
+    if (std::filesystem::is_regular_file(synExe, ec)) {
+        ScanTarget t;
+        t.kind = TargetKind::File;
+        t.displayName = "Synaptics.exe (ProgramData)";
+        t.filePath = synExe.wstring();
+        t.extraLocation = synExe.wstring();
+        out.push_back(std::move(t));
+    }
+
+    // 2. Backdoor/Kantu registry anchor HKU\<SID>\Software\Microsoft\kantu (Intel #6)
+    auto checkKantuKey = [&](HKEY root, const std::wstring &rootLabel, const std::wstring &sub) {
+        HKEY hK = nullptr;
+        if (RegOpenKeyExW(root, sub.c_str(), 0, KEY_READ, &hK) == ERROR_SUCCESS) {
+            RegCloseKey(hK);
+            ScanTarget t;
+            t.kind = TargetKind::RegistryHijack;
+            t.displayName = "Backdoor/Kantu Registry Anchor";
+            t.extraLocation = rootLabel + L"\\" + sub;
+            t.extraValueName = L"";
+            t.extraMeta = L"kantu_registry_anchor";
+            out.push_back(std::move(t));
+        }
+    };
+
+    DWORD idx = 0;
+    wchar_t sidBuf[256];
+    bool foundAny = false;
+    while (true) {
+        DWORD sidLen = 256;
+        if (RegEnumKeyExW(HKEY_USERS, idx++, sidBuf, &sidLen, nullptr, nullptr, nullptr, nullptr)
+                != ERROR_SUCCESS) {
+            break;
+        }
+        std::wstring sid(sidBuf, sidLen);
+        std::wstring low = toLowerWide(sid);
+        if (!low.starts_with(L"s-1-5-21-") || low.ends_with(L"_classes")) continue;
+        foundAny = true;
+        checkKantuKey(HKEY_USERS, L"HKU", sid + L"\\Software\\Microsoft\\kantu");
+    }
+    if (!foundAny) {
+        checkKantuKey(HKEY_CURRENT_USER, L"HKCU", L"Software\\Microsoft\\kantu");
+    }
+
+    // 3. Backdoor/Kantu drop directory %LocalAppData%\sord\ (begonia.jpg / ViewHelper.dll / zanbacng.jpg)
+    for (const auto &u : enumerateActiveUserFolders()) {
+        if (u.desktop.empty()) continue;
+        std::filesystem::path userProfile = std::filesystem::path(u.desktop).parent_path();
+        std::filesystem::path sordDir = userProfile / L"AppData" / L"Local" / L"sord";
+        if (std::filesystem::is_directory(sordDir, ec)) {
+            for (auto it = std::filesystem::directory_iterator(sordDir, ec);
+                    it != std::filesystem::directory_iterator(); it.increment(ec)) {
+                if (ec || !it->is_regular_file(ec)) continue;
+                ScanTarget t;
+                t.kind = TargetKind::File;
+                t.displayName = wideToUtf8(it->path().filename().wstring());
+                t.filePath = it->path().wstring();
+                t.extraLocation = t.filePath;
+                out.push_back(std::move(t));
+            }
+        }
+    }
 }
 
 } // namespace
@@ -1458,6 +1530,7 @@ std::vector<ScanTarget> enumerateQuickPupTargets()
     enumComHijacks(targets);
     enumUserChoiceHijacks(targets);
     enumDesktopShellHijacks(targets);
+    enumKnownBackdoorAnchors(targets);
     enumAmsiRegistryAudit(targets);
     enumShortcuts(targets);
     enumRunningProcesses(targets);

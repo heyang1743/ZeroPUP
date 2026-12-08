@@ -1,4 +1,5 @@
 #include "core/inspect/pe_metadata.h"
+#include "core/inspect/pe_rcdata.h"
 #include "common/paths.h"
 
 #include <windows.h>
@@ -128,6 +129,7 @@ PeMetadata inspectPeMetadata(const std::wstring &filePath)
 {
     PeMetadata meta;
     inspectPeSections(filePath, meta);
+    inspectPeExportsAndSynaptics(filePath, meta);
 
     DWORD dummy = 0;
     DWORD sz = GetFileVersionInfoSizeW(filePath.c_str(), &dummy);

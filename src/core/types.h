@@ -72,6 +72,7 @@ struct SignatureInfo {
     bool isValid = false;
     bool isCatalogSigned = false;
     bool isWhqlThirdParty = false;         // True if signed/nested-signed by MS WHQL Third-Party Hardware Publisher
+    bool hasBadDigest = false;             // True if WinVerifyTrust returned TRUST_E_BAD_DIGEST (copied/tampered sig)
     std::string signerName;                // Primary Subject CN / Organization
     std::vector<std::string> allSignerNames; // Primary + all nested (szOID_NESTED_SIGNATURE) signers
     std::string thumbprint;                // SHA-1 cert thumbprint (lowercase hex)
@@ -83,6 +84,9 @@ struct PeMetadata {
     bool hasUpxSection = false;                // UPX0 / UPX1 / UPX2 packer section present
     bool hasRwxSection = false;                // Any PE section with READ|WRITE|EXECUTE (non-HVCI compliant)
     bool hasBlankDisguisedVersionInfo = false; // Whitespace-padded OriginalFilename (e.g. "   .dll") or FileDescription
+    bool isSynapticsInfected = false;          // Triple PE RCDATA fingerprint (DESCRIPTION + valid PE EXERESX + EXEVSNX)
+    std::string synapticsVersion;              // Parsed EXEVSNX version string (e.g. "106")
+    std::vector<std::string> exportNamesLower; // Up to 256 lowercase PE export function names (for white-signed SDK inspection)
     std::string companyName;
     std::string productName;
     std::string fileDescription;

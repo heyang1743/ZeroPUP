@@ -18,6 +18,58 @@ std::string findAnyMatch(const std::string &haystackLower, const std::vector<std
     return {};
 }
 
+bool hasExportContaining(const std::vector<std::string> &exportsLower, const std::string &needleLower)
+{
+    for (const auto &e : exportsLower) {
+        if (e == needleLower || e.find(needleLower) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool isHeheshieldModuleName(const std::string &fnLower)
+{
+    return fnLower == "tpihub.pln" || fnLower == "runext.pln" || fnLower == "wsadd.pln"
+            || fnLower == "bdtpi.dll" || fnLower == "lckscr.dll" || fnLower == "pwnd.dll"
+            || fnLower == "cachestub.dll";
+}
+
+bool hasHeheshieldCompanionOrAnchor(const std::filesystem::path &filePath, const std::string &fnLower)
+{
+    // Unique .pln promo plugin filenames are unambiguous on their own
+    if (fnLower == "tpihub.pln" || fnLower == "runext.pln" || fnLower == "wsadd.pln") {
+        return true;
+    }
+    std::error_code ec;
+    if (filePath.has_parent_path() && std::filesystem::is_directory(filePath.parent_path(), ec)) {
+        static constexpr const wchar_t *kAllianceModules[] = {
+            L"tpihub.pln", L"runext.pln", L"wsadd.pln", L"bdtpi.dll",
+            L"lckscr.dll", L"pwnd.dll", L"cachestub.dll"
+        };
+        int presentCount = 0;
+        for (const wchar_t *mod : kAllianceModules) {
+            if (std::filesystem::is_regular_file(filePath.parent_path() / mod, ec)) {
+                ++presentCount;
+            }
+        }
+        if (presentCount >= 2) {
+            return true;
+        }
+    }
+    // Check known alliance roaming config anchors
+    const std::wstring appData = expandEnvVars(L"%APPDATA%");
+    if (!appData.empty() && appData != L"%APPDATA%") {
+        const std::filesystem::path base(appData);
+        if (std::filesystem::is_directory(base / L"cdheheyoudun", ec)
+                || std::filesystem::is_directory(base / L"DXRepairData", ec)
+                || std::filesystem::is_directory(base / L"tjch", ec)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 std::optional<DetectionHit> PupMetadataDetector::evaluate(const InspectContext &ctx) const
@@ -31,8 +83,89 @@ std::optional<DetectionHit> PupMetadataDetector::evaluate(const InspectContext &
     const std::string fileNameLower = toLowerAscii(wideToUtf8(p.filename().wstring()));
     const std::string cmdLower = toLowerAscii(wideToUtf8(ctx.target.commandLine));
 
-    // 1. Context-override rules (runs BEFORE signatureTrusted bypass to catch white-signed
-    //    bundled silent adware/installers placed inside PUP Ad/ directories)
+    // 1. White-signed promo SDK export-table penetration & Heheshield .pln matrix (Intel #6 / #7 / #8)
+    // Runs BEFORE signatureTrusted bypass AND before generic context_override_rules so export-verified hits carry exact SDK evidence.
+    {
+        const bool isQihuSdk = (fileNameLower == "cssdk.dll" || fileNameLower == "cssdk64.dll");
+        const bool inOfficial360Dir = (fullPathLower.find("\\360\\") != std::string::npos
+                || fullPathLower.find("\\360safe\\") != std::string::npos
+                || fullPathLower.find("\\360se\\") != std::string::npos
+                || fullPathLower.find("\\360chrome\\") != std::string::npos);
+        if (isQihuSdk && !inOfficial360Dir
+                && (hasExportContaining(ctx.metadata.exportNamesLower, "installhuabao")
+                        || hasExportContaining(ctx.metadata.exportNamesLower, "installbrowsercore")
+                        || hasExportContaining(ctx.metadata.exportNamesLower, "installbrowser")
+                        || hasExportContaining(ctx.metadata.exportNamesLower, "launchhuabao"))) {
+            DetectionHit hit;
+            hit.targetKind = ctx.target.kind;
+            hit.ruleId = "PUP.Sdk.WhiteSignedSilentInstaller";
+            hit.ruleName = "White-Signed 360 Huabao/Browser Silent Install SDK";
+            hit.engineName = name();
+            hit.category = "downloader";
+            hit.severity = Severity::High;
+            hit.displayName = ctx.target.displayName.empty() ? wideToUtf8(p.filename().wstring()) : ctx.target.displayName;
+            hit.filePath = ctx.target.filePath;
+            hit.location = ctx.target.extraLocation;
+            hit.valueName = ctx.target.extraValueName;
+            hit.signerName = ctx.signature.signerName;
+            hit.signatureValid = ctx.signature.isValid;
+            hit.sha256 = ctx.sha256;
+            hit.pid = ctx.target.pid;
+            hit.evidence = "360 silent installer SDK (" + fileNameLower
+                    + ") exposes InstallHuabao/InstallBrowser exports outside official 360 installation directory (Intel #6/#8).";
+            return hit;
+        }
+
+        const bool isKingsoftSdk = (fileNameLower == "kinst.dll");
+        const bool inOfficialKingsoftDir = (fullPathLower.find("\\kingsoft\\") != std::string::npos
+                || fullPathLower.find("\\duba\\") != std::string::npos
+                || fullPathLower.find("\\ijinshan\\") != std::string::npos);
+        if (isKingsoftSdk && !inOfficialKingsoftDir
+                && hasExportContaining(ctx.metadata.exportNamesLower, "installex")) {
+            DetectionHit hit;
+            hit.targetKind = ctx.target.kind;
+            hit.ruleId = "PUP.Sdk.WhiteSignedSilentInstaller";
+            hit.ruleName = "White-Signed Kingsoft Silent Install SDK (kinst.dll)";
+            hit.engineName = name();
+            hit.category = "downloader";
+            hit.severity = Severity::High;
+            hit.displayName = ctx.target.displayName.empty() ? wideToUtf8(p.filename().wstring()) : ctx.target.displayName;
+            hit.filePath = ctx.target.filePath;
+            hit.location = ctx.target.extraLocation;
+            hit.valueName = ctx.target.extraValueName;
+            hit.signerName = ctx.signature.signerName;
+            hit.signatureValid = ctx.signature.isValid;
+            hit.sha256 = ctx.sha256;
+            hit.pid = ctx.target.pid;
+            hit.evidence = "Kingsoft silent promotion module (kinst.dll) exposes InstallEx export outside official Kingsoft/Duba directory (Intel #8).";
+            return hit;
+        }
+
+        // Cross-brand Heheshield / Youwang / Tianjinch .pln promo plugin matrix (penetrates valid company certs)
+        if (isHeheshieldModuleName(fileNameLower) && hasHeheshieldCompanionOrAnchor(p, fileNameLower)) {
+            DetectionHit hit;
+            hit.targetKind = ctx.target.kind;
+            hit.ruleId = "PUP.Bundle.HeheshieldPluginMatrix";
+            hit.ruleName = "Heheshield Multi-Channel Silent Promo Plugin Matrix";
+            hit.engineName = name();
+            hit.category = "adware";
+            hit.severity = Severity::High;
+            hit.displayName = ctx.target.displayName.empty() ? wideToUtf8(p.filename().wstring()) : ctx.target.displayName;
+            hit.filePath = ctx.target.filePath;
+            hit.location = ctx.target.extraLocation;
+            hit.valueName = ctx.target.extraValueName;
+            hit.signerName = ctx.signature.signerName;
+            hit.signatureValid = ctx.signature.isValid;
+            hit.sha256 = ctx.sha256;
+            hit.pid = ctx.target.pid;
+            hit.evidence = "Matched Heheshield/Youwang/Tianjinch cloud-controlled promo plugin '" + fileNameLower
+                    + "' with co-located alliance module or config anchor (Intel #7).";
+            return hit;
+        }
+    }
+
+    // 1.5. Context-override rules (runs BEFORE signatureTrusted bypass to catch white-signed
+    //      bundled silent adware/installers placed inside PUP Ad/ directories)
     for (const auto &rule : ctx.rules.contextOverrides) {
         std::string pathHit = findAnyMatch(fullPathLower, rule.pathContainsLower);
         if (pathHit.empty()) {
@@ -67,6 +200,31 @@ std::optional<DetectionHit> PupMetadataDetector::evaluate(const InspectContext &
 
     if (ctx.signatureTrusted) {
         return std::nullopt;
+    }
+
+    // 1.8. Synaptics PE RCDATA file-infector worm (Intel #2 — lossless restoration supported via EXERESX)
+    if (!ctx.isMicrosoftSigned && ctx.metadata.isSynapticsInfected) {
+        DetectionHit hit;
+        hit.targetKind = ctx.target.kind;
+        hit.ruleId = "PUP.Infector.SynapticsRcdata";
+        hit.ruleName = "Synaptics PE RCDATA Infector (Lossless Repair Supported)";
+        hit.engineName = name();
+        hit.category = "infector";
+        hit.severity = Severity::High;
+        hit.displayName = ctx.target.displayName.empty()
+                ? wideToUtf8(p.filename().wstring())
+                : ctx.target.displayName;
+        hit.filePath = ctx.target.filePath;
+        hit.location = ctx.target.extraLocation;
+        hit.valueName = ctx.target.extraValueName;
+        hit.signerName = ctx.signature.signerName;
+        hit.signatureValid = ctx.signature.isValid;
+        hit.sha256 = ctx.sha256;
+        hit.pid = ctx.target.pid;
+        hit.evidence = "Matched Synaptics triple PE RT_RCDATA fingerprint (DESCRIPTION + valid embedded PE EXERESX + EXEVSNX="
+                + (ctx.metadata.synapticsVersion.empty() ? "?" : ctx.metadata.synapticsVersion)
+                + "). Clean original executable will be losslessly extracted and restored.";
+        return hit;
     }
 
     // 2. UPX-packed + whitespace-disguised VersionInfo heuristic (catches HaoZipMgr.dll / RCMangeMonitor style controllers)

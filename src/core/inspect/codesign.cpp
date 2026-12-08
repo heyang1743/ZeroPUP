@@ -316,11 +316,13 @@ SignatureInfo inspectCodeSignature(const std::wstring &filePath)
         return info;
     }
 
-    // Embedded signature exists but failed chain/trust check — still extract signer for PUP blacklist matching
+    // Embedded signature exists but failed chain/trust check — still extract signer for PUP blacklist matching.
+    // Precisely flag TRUST_E_BAD_DIGEST (copied/repackaged certificate or tampered PE body) vs expired/untrusted certs.
     info.isSigned = true;
     info.isValid = false;
+    info.hasBadDigest = (embeddedStatus == TRUST_E_BAD_DIGEST);
     extractEmbeddedSigner(filePath, info);
-    info.statusText = "Untrusted/Invalid";
+    info.statusText = info.hasBadDigest ? "Corrupt/Tampered Digest (TRUST_E_BAD_DIGEST)" : "Untrusted/Invalid";
     return info;
 }
 

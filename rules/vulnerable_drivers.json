@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-06",
+  "updated_at": "2026-12-08",
   "description": "Lightweight BYOVD (Bring Your Own Vulnerable Driver) & aggressive PUP kernel driver blocklist (SHA-256 overrides WHQL/trusted signers). Hot-reloadable and sealed by IntegrityGuard.",
   "byovd_sha256": [
     {
@@ -118,6 +118,22 @@
       "reason": "Known popup adware vendor kernel driver"
     },
     {
+      "id": "PUP.Driver.LafaCalendar",
+      "name": "Lafa Calendar Rootkit Kernel Driver Publisher",
+      "match_contains": "上海九罗网络科技有限公司",
+      "severity": "high",
+      "category": "rootkit",
+      "reason": "Rootkit publisher distributing udwnapi.sys modular kernel driver (Intel #9)"
+    },
+    {
+      "id": "PUP.Driver.21Yasuo",
+      "name": "21Yasuo Bundler Kernel Driver Publisher",
+      "match_contains": "重庆智领云英教育科技有限公司",
+      "severity": "high",
+      "category": "driver",
+      "reason": "21压缩 bundler publisher distributing Lafa Calendar rootkit (Intel #9)"
+    },
+    {
       "id": "PUP.Driver.ZeroPUPTest",
       "name": "ZeroPUP Test PUP Driver Signer",
       "match_contains": "ZeroPUP-Test-Driver-Signer",
@@ -138,6 +154,8 @@
     "haozipvirtualcdbus",
     "kuaizipdrv",
     "mininewsdrv",
+    "udwnapi",
+    "zanbacng",
     "zeropup_test_drv"
   ]
 }

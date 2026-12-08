@@ -28,6 +28,30 @@
       "reason": "LocalSystem service DLL that loads HaoZipMgr.dll (ExportFunc9/10) and pulls cloud tasks from keansoft.cn"
     },
     {
+      "id": "PUP.Hash.Kantu.Backdoor1",
+      "name": "Backdoor/Kantu Promotional Dropper Module #1",
+      "sha256": "b6423a82420e663486391f4bf607c7e930bd21ad1cc2b719a9bf90abb1df49bb",
+      "severity": "high",
+      "category": "downloader",
+      "reason": "Verified Backdoor/Kantu.b promotional payload SHA-256 (Huorong Labs 2025-07)"
+    },
+    {
+      "id": "PUP.Hash.Kantu.Backdoor2",
+      "name": "Backdoor/Kantu Promotional Dropper Module #2",
+      "sha256": "fdd92ebfca77e3fe245b0857378d8015b71e770b5de27322177a0d3765431c25",
+      "severity": "high",
+      "category": "downloader",
+      "reason": "Verified Backdoor/Kantu.b promotional payload SHA-256 (Huorong Labs 2025-07)"
+    },
+    {
+      "id": "PUP.Hash.Kantu.Backdoor3",
+      "name": "Backdoor/Kantu Promotional Dropper Module #3",
+      "sha256": "c5e9b326188d40e6d175cc074f6a271d0a2eed173963d929da9606c742832ef1",
+      "severity": "high",
+      "category": "downloader",
+      "reason": "Verified Backdoor/Kantu.b promotional payload SHA-256 (Huorong Labs 2025-07)"
+    },
+    {
       "id": "PUP.Hash.ZeroPUPTest",
       "name": "ZeroPUP Test User-Mode PUP Hash",
       "sha256": "7b2c9a6f4c1e8b3d5a0f9e2c1d4b6a8f0e3c5a7d9b1f4e6c8a0d2b4f6e8a1c3d",
@@ -62,6 +86,45 @@
       "severity": "high",
       "category": "downloader",
       "reason": "Legitimately signed third-party ad/downloader SDK bundled inside a known PUP directory or invoked with silent install flags"
+    },
+    {
+      "id": "PUP.Context.QihuHuabaoSdk",
+      "name": "White-Signed 360 Huabao/Browser Silent Install SDK Dropped Outside Official Dir",
+      "path_contains": [
+        "\\temp\\",
+        "\\appdata\\",
+        "\\sord\\",
+        "\\downloads\\",
+        "\\zeropup_ctx_test\\"
+      ],
+      "filename_contains": [
+        "cssdk.dll",
+        "cssdk64.dll"
+      ],
+      "command_contains": [],
+      "severity": "high",
+      "category": "downloader",
+      "reason": "360 Huabao/Browser silent installer SDK (cssdk/cssdk64.dll) dropped into temporary/third-party promo directory (Intel #6/#8)"
+    },
+    {
+      "id": "PUP.Context.KingsoftSilentSdk",
+      "name": "White-Signed Kingsoft Silent Installer SDK (kinst.dll) Dropped Outside Official Dir",
+      "path_contains": [
+        "\\temp\\",
+        "\\appdata\\",
+        "\\downloads\\",
+        "\\zeropup_ctx_test\\"
+      ],
+      "filename_contains": [
+        "kinst.dll"
+      ],
+      "command_contains": [
+        "g_cli_rs",
+        " -rs"
+      ],
+      "severity": "high",
+      "category": "downloader",
+      "reason": "Kingsoft generic silent promotion installer module (kinst.dll) dropped into temporary/third-party directory (Intel #8)"
     }
   ],
   "pup_signers": [
@@ -104,6 +167,22 @@
       "severity": "high",
       "category": "adware",
       "reason": "Popup adware publisher signature"
+    },
+    {
+      "id": "PUP.Signer.LafaCalendar",
+      "name": "Lafa Calendar Rootkit Dropper Publisher",
+      "match_contains": "上海九罗网络科技有限公司",
+      "severity": "high",
+      "category": "rootkit",
+      "reason": "Publisher signing LFCalendar.exe which drops udwnapi.sys modular kernel rootkit (Intel #9)"
+    },
+    {
+      "id": "PUP.Signer.21Yasuo",
+      "name": "21Yasuo Bundler Publisher",
+      "match_contains": "重庆智领云英教育科技有限公司",
+      "severity": "high",
+      "category": "downloader",
+      "reason": "Publisher of 21压缩 bundler distributing Lafa Calendar kernel rootkit (Intel #9)"
     },
     {
       "id": "PUP.Signer.ZeroPUPTest",
@@ -289,6 +368,48 @@
       "severity": "high",
       "category": "adware",
       "reason": "Matches known PUP/adware metadata or installation footprint"
+    },
+    {
+      "id": "PUP.Meta.KantuBackdoor",
+      "name": "Backdoor/Kantu Promotional Trojan & Lockscreen Ad Module",
+      "filename_contains": [
+        "soft_libexpat.dll",
+        "viewhelper.dll",
+        "begonia.jpg",
+        "zanbacng.jpg",
+        "1018x32.dll",
+        "1018x64.dll",
+        "kantu365huabao",
+        "365kantuscreen"
+      ],
+      "company_contains": [],
+      "product_contains": [],
+      "path_contains": [
+        "\\appdata\\local\\sord\\",
+        "\\kantu365huabao\\"
+      ],
+      "severity": "high",
+      "category": "downloader",
+      "reason": "Matches verified Backdoor/Kantu.b promotional backdoor, NSIS loader, or lockscreen adware module (Intel #6)"
+    },
+    {
+      "id": "PUP.Meta.LafaRootkit",
+      "name": "Lafa Calendar / 21Yasuo Rootkit & Explorer Promotion Module",
+      "filename_contains": [
+        "lfcalendar.exe",
+        "expfc.dll",
+        "expfc64.dll",
+        "udwnapi.sys"
+      ],
+      "company_contains": [],
+      "product_contains": [
+        "拉法日历",
+        "21压缩"
+      ],
+      "path_contains": [],
+      "severity": "high",
+      "category": "rootkit",
+      "reason": "Matches Lafa Calendar / 21Yasuo multi-module kernel rootkit & Explorer injector payload (Intel #9)"
     }
   ],
   "persistence_patterns": [
@@ -350,6 +471,35 @@
       "severity": "high",
       "category": "persistence",
       "reason": "Matches verified 2345/HaoZip/Kean/Qnw auto-respawn service, cloud pusher, or homepage/assoc-lock entry"
+    },
+    {
+      "id": "PUP.Persist.SynapticsWorm",
+      "name": "Synaptics PE RCDATA Infector Worm Persistence",
+      "name_contains": [],
+      "command_contains": [
+        "\\programdata\\synaptics\\synaptics.exe"
+      ],
+      "severity": "high",
+      "category": "persistence",
+      "reason": "Synaptics PE file-infector worm persistence under ProgramData (distinct from genuine Program Files driver, Intel #2)"
+    },
+    {
+      "id": "PUP.Persist.KantuAndHeheshield",
+      "name": "Backdoor/Kantu, Lafa Rootkit, or Heheshield Silent Promo Persistence",
+      "name_contains": [
+        "lfcalendar"
+      ],
+      "command_contains": [
+        "begonia.jpg",
+        "/startup_source=mengfan1",
+        "--dll runext.pln",
+        "kantu365huabao",
+        "365kantuscreen",
+        "lfcalendar.exe"
+      ],
+      "severity": "high",
+      "category": "persistence",
+      "reason": "Matches verified Backdoor/Kantu fake-image task, hidden WPS DAU faking, Heheshield silent runner, or Lafa Rootkit (Intel #6/#7/#9)"
     }
   ],
   "shortcut_hijack": {

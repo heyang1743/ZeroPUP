@@ -41,7 +41,7 @@ namespace zeropup {
 
 namespace {
 
-constexpr const char *kAppVersion = "1.1.7";
+constexpr const char *kAppVersion = "1.1.7.1";
 
 std::unordered_set<std::wstring> queryLoadedKernelDriverPathsLower()
 {

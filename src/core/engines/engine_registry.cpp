@@ -42,7 +42,16 @@ bool isPeLikePath(const std::wstring &p)
 {
     std::wstring low = toLowerWide(p);
     return low.ends_with(L".exe") || low.ends_with(L".dll") || low.ends_with(L".msi")
-            || low.ends_with(L".sys") || low.ends_with(L".scr") || low.ends_with(L".com");
+            || low.ends_with(L".sys") || low.ends_with(L".scr") || low.ends_with(L".com")
+            || low.ends_with(L".pln");
+}
+
+bool needsWhiteSignedExportPrecheck(const std::wstring &p)
+{
+    std::wstring fn = toLowerWide(std::filesystem::path(p).filename().wstring());
+    return fn == L"cssdk.dll" || fn == L"cssdk64.dll" || fn == L"kinst.dll"
+            || fn.ends_with(L".pln") || fn == L"bdtpi.dll" || fn == L"lckscr.dll"
+            || fn == L"pwnd.dll" || fn == L"cachestub.dll";
 }
 
 } // namespace
@@ -198,6 +207,9 @@ std::optional<DetectionHit> EngineRegistry::inspectTarget(const ScanTarget &targ
                         }
                     }
                 }
+            } else if (needsWhiteSignedExportPrecheck(target.filePath)) {
+                // Even if white-signed by a major vendor, inspect PE exports for known silent-install SDKs / .pln modules
+                ctx.metadata = inspectPeMetadata(target.filePath);
             }
         }
     }
