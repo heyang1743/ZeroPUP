@@ -23,6 +23,8 @@
 #define APP_GUARD_EXE "ZeroPUPGuard.exe"
 #define APP_UI_EXE "ZeroPUPUI.exe"
 #define APP_POPUP_EXE "ZeroPUPPopupBlocker.exe"
+#define APP_WIN7_BAT "ZeroPUP-Win7-Console.bat"
+#define APP_ICON_FILE "ZeroPUP.ico"
 #define APP_SVC_NAME "ZeroPUPGuardSvc"
 
 [Setup]
@@ -40,13 +42,15 @@ DefaultDirName={autopf}\{#APP_NAME}
 DefaultGroupName={#APP_NAME}
 DisableProgramGroupPage=yes
 PrivilegesRequired=admin
-MinVersion=10.0.17763
+; Supports Windows 7 SP1 x64 through Windows 11 x64 in a single adaptive installer
+; (Note: build with Inno Setup 6.2.2 or earlier to preserve Windows 7 SP1 installer stub support)
+MinVersion=6.1sp1
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir={#OUTPUT_DIR}
 OutputBaseFilename={#OUTPUT_FILENAME}
 SetupIconFile=..\src\ui\assets\ZeroPUP.ico
-UninstallDisplayIcon={app}\{#APP_UI_EXE}
+UninstallDisplayIcon={app}\{#APP_GUARD_EXE}
 UninstallDisplayName={#APP_NAME}
 CloseApplications=yes
 RestartApplications=no
@@ -70,6 +74,8 @@ zh_CN.StatusInstallSvc=正在注册并启动 ZeroPUPGuardSvc 系统服务与防�
 en.StatusInstallSvc=Registering and starting ZeroPUPGuardSvc with self-defense hardening...
 zh_CN.LaunchUI=立即打开 ZeroPUP 主界面
 en.LaunchUI=Launch ZeroPUP now
+zh_CN.LaunchConsole=立即打开 ZeroPUP 控制台
+en.LaunchConsole=Launch ZeroPUP Console now
 zh_CN.AskDeleteData=是否同时删除 C:\ProgramData\ZeroPUP 下的日志、白名单与隔离区文件？%n%n如果您隔离过可能误报的文件，建议点击「否」保留数据。
 en.AskDeleteData=Do you also want to delete logs, allowlist, and quarantined files under C:\ProgramData\ZeroPUP?%n%nClick No if you wish to keep your quarantine vault and settings.
 zh_CN.SilentBlocked=ZeroPUP 强力自保护已开启，禁止静默卸载或静默覆盖安装。请以交互模式运行并完成人机安全验证。
@@ -79,19 +85,22 @@ en.AuthFailed=ZeroPUP security verification was cancelled or failed. Maintenance
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:TaskDesktopIcon}"
-Name: "autostartui"; Description: "{cm:TaskAutoStartUI}"
+Name: "autostartui"; Description: "{cm:TaskAutoStartUI}"; Check: IsWin10OrNewer
 Name: "autostartpopup"; Description: "{cm:TaskAutoStartPopup}"
 
 [Files]
 Source: "{#BUILD_DIR}\{#APP_GUARD_EXE}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BUILD_DIR}\{#APP_UI_EXE}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BUILD_DIR}\{#APP_POPUP_EXE}"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "{#BUILD_DIR}\slint_cpp.dll"; DestDir: "{app}"; Flags: ignoreversion
+; Modern Slint GUI components: installed ONLY on Windows 10 (1809+) / Windows 11
+Source: "{#BUILD_DIR}\{#APP_UI_EXE}"; DestDir: "{app}"; Flags: ignoreversion; Check: IsWin10OrNewer
+Source: "{#BUILD_DIR}\slint_cpp.dll"; DestDir: "{app}"; Flags: ignoreversion; Check: IsWin10OrNewer
+; Windows 7 SP1 / 8.x console launcher & standalone shortcut icon: installed ONLY on pre-Win10 1809 systems
+Source: "{#BUILD_DIR}\{#APP_WIN7_BAT}"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist; Check: IsLegacyWin
+Source: "..\src\ui\assets\{#APP_ICON_FILE}"; DestDir: "{app}"; Flags: ignoreversion; Check: IsLegacyWin
 Source: "{#BUILD_DIR}\vcruntime140*.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#BUILD_DIR}\msvcp140*.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#BUILD_DIR}\concrt140.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#BUILD_DIR}\rules\*"; DestDir: "{app}\rules"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "{#BUILD_DIR}\ZeroPUP-Win7-Console.bat"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.zh-CN.md"; DestDir: "{app}"; Flags: ignoreversion
@@ -101,27 +110,48 @@ Source: "..\README.zh-CN.md"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{commonappdata}\{#APP_NAME}"; Flags: uninsneveruninstall
 
 [Icons]
-Name: "{group}\{#APP_NAME}"; Filename: "{app}\{#APP_UI_EXE}"; WorkingDir: "{app}"
+; Windows 10 (1809+) / Windows 11 shortcuts -> Slint GUI
+Name: "{group}\{#APP_NAME}"; Filename: "{app}\{#APP_UI_EXE}"; WorkingDir: "{app}"; Check: IsWin10OrNewer
+Name: "{commondesktop}\{#APP_NAME}"; Filename: "{app}\{#APP_UI_EXE}"; WorkingDir: "{app}"; Tasks: desktopicon; Check: IsWin10OrNewer
+; Windows 7 SP1 / 8.x shortcuts -> interactive console BAT with ZeroPUP shield icon
+Name: "{group}\{#APP_NAME}"; Filename: "{app}\{#APP_WIN7_BAT}"; WorkingDir: "{app}"; IconFilename: "{app}\{#APP_ICON_FILE}"; Check: IsLegacyWin
+Name: "{commondesktop}\{#APP_NAME}"; Filename: "{app}\{#APP_WIN7_BAT}"; WorkingDir: "{app}"; IconFilename: "{app}\{#APP_ICON_FILE}"; Tasks: desktopicon; Check: IsLegacyWin
+; Universal Win7 ~ Win11 standalone Popup Blocker & Uninstaller shortcuts
 Name: "{group}\{#APP_NAME} 弹窗拦截器"; Filename: "{app}\{#APP_POPUP_EXE}"; WorkingDir: "{app}"
 Name: "{group}\{cm:UninstallProgram,{#APP_NAME}}"; Filename: "{uninstallexe}"
-Name: "{commondesktop}\{#APP_NAME}"; Filename: "{app}\{#APP_UI_EXE}"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Registry]
-; Optional logon tray UI startup (starts minimized to tray without popping up a window)
-Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "ZeroPUPUI"; ValueData: """{app}\{#APP_UI_EXE}"" --minimized"; Flags: uninsdeletevalue; Tasks: autostartui
+; Optional logon tray UI startup (Win10 1809+ / Win11 only)
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "ZeroPUPUI"; ValueData: """{app}\{#APP_UI_EXE}"" --minimized"; Flags: uninsdeletevalue; Tasks: autostartui; Check: IsWin10OrNewer
+; Optional logon standalone Popup Blocker tray startup (Win7 SP1 ~ Win11)
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "ZeroPUPPopupBlocker"; ValueData: """{app}\{#APP_POPUP_EXE}"" --minimized"; Flags: uninsdeletevalue; Tasks: autostartpopup
 
 [Run]
 ; Register LocalSystem service (configures SCM 1s/2s/5s auto-recovery & starts service;
 ; service startup automatically applies Program Files & ProgramData NTFS ACL + DACL locks)
 Filename: "{app}\{#APP_GUARD_EXE}"; Parameters: "--install-service"; StatusMsg: "{cm:StatusInstallSvc}"; Flags: runhidden waituntilterminated
-Filename: "{app}\{#APP_UI_EXE}"; Description: "{cm:LaunchUI}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\{#APP_UI_EXE}"; Description: "{cm:LaunchUI}"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: IsWin10OrNewer
+Filename: "{app}\{#APP_WIN7_BAT}"; Description: "{cm:LaunchConsole}"; Flags: nowait postinstall skipifsilent shellexec; Check: IsLegacyWin
 
 [UninstallRun]
 ; Authorized maintenance unlock + service stop/removal before Inno Setup removes {app}
 Filename: "{app}\{#APP_GUARD_EXE}"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated; RunOnceId: "ZeroPUPUninstallSvc"
 
 [Code]
+// True on Windows 10 1809 (Build 17763) and Windows 11+ where Slint UI (ZeroPUPUI.exe) is supported.
+function IsWin10OrNewer(): Boolean;
+var
+  Version: TWindowsVersion;
+begin
+  GetWindowsVersionEx(Version);
+  Result := (Version.Major > 10) or ((Version.Major = 10) and (Version.Build >= 17763));
+end;
+
+function IsLegacyWin(): Boolean;
+begin
+  Result := not IsWin10OrNewer();
+end;
+
 // Resolve the ACTUAL directory of any currently registered ZeroPUPGuardSvc (even if previously
 // installed from a different folder/build) so maintenance verification always launches the exact
 // paired ZeroPUPUI.exe matching the running service's compile-time SHA-256 baseline.
@@ -180,6 +210,7 @@ function AuthorizeMaintenanceIfNeeded(const InstallDir: string; const Reason: st
   const IsSilent: Boolean; var OutError: string): Boolean;
 var
   UiExe: string;
+  GuardExe: string;
   ResultCode: Integer;
 begin
   Result := True;
@@ -196,24 +227,43 @@ begin
   end;
 
   UiExe := AddBackslash(InstallDir) + '{#APP_UI_EXE}';
-  if not FileExists(UiExe) then
+  GuardExe := AddBackslash(InstallDir) + '{#APP_GUARD_EXE}';
+
+  // Win10 1809+ / Win11 with Slint UI installed: launch ZeroPUPUI --maintenance-auth
+  if IsWin10OrNewer() and FileExists(UiExe) then
   begin
-    OutError := ExpandConstant('{cm:AuthFailed}');
-    Result := False;
+    if Exec(UiExe, '--maintenance-auth --reason ' + Reason, InstallDir, SW_SHOWNORMAL,
+            ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+    begin
+      Result := True;
+    end
+    else
+    begin
+      OutError := ExpandConstant('{cm:AuthFailed}');
+      Result := False;
+    end;
     Exit;
   end;
 
-  // Launch standalone server-rendered 6-digit visual challenge (+ optional Tamper PIN) window
-  if Exec(UiExe, '--maintenance-auth --reason ' + Reason, InstallDir, SW_SHOWNORMAL,
-          ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+  // Windows 7 SP1 / 8.x (no ZeroPUPUI.exe installed): launch ZeroPUPGuard's built-in
+  // pure Win32 GDI 6-digit anti-OCR challenge dialog to verify, stop service, and unlock dirs!
+  if FileExists(GuardExe) then
   begin
-    Result := True;
-  end
-  else
-  begin
-    OutError := ExpandConstant('{cm:AuthFailed}');
-    Result := False;
+    if Exec(GuardExe, '--interactive-stop-service', InstallDir, SW_HIDE,
+            ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+    begin
+      Result := True;
+    end
+    else
+    begin
+      OutError := ExpandConstant('{cm:AuthFailed}');
+      Result := False;
+    end;
+    Exit;
   end;
+
+  OutError := ExpandConstant('{cm:AuthFailed}');
+  Result := False;
 end;
 
 function PrepareExistingInstallationForMaintenance(const InstallDir: string): Boolean;
