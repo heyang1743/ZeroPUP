@@ -1,0 +1,112 @@
+{
+  "version": 1,
+  "updated_at": "2026-12-13",
+  "rules": [
+    {
+      "id": "POPUP.Kantu.PopTips",
+      "name": "看图后门无边框推广弹窗 (class_poptips)",
+      "enabled": true,
+      "class_names": ["class_poptips"],
+      "action": "close",
+      "allow_terminate_dedicated": true
+    },
+    {
+      "id": "POPUP.Heheshield.CefLockScreen",
+      "name": "赫赫有盾 / 小蓝鸽锁屏与桌面广告 (cefwebview)",
+      "enabled": true,
+      "process_names": ["cefwebview.exe"],
+      "exe_path_contains": ["cdheheyoudun", "dxrepair", "heheshield", "tjch", "bluedove"],
+      "action": "close",
+      "allow_terminate_dedicated": true
+    },
+    {
+      "id": "POPUP.WPS.Notify",
+      "name": "WPS 热点 / 稻壳会员独立推送弹窗",
+      "enabled": true,
+      "process_names": ["wpsnotify.exe"],
+      "max_width": 860,
+      "max_height": 640,
+      "action": "close",
+      "allow_terminate_dedicated": true
+    },
+    {
+      "id": "POPUP.Sogou.SgToolAd",
+      "name": "搜狗输入法后台资讯 / 智慧推广弹窗",
+      "enabled": true,
+      "process_names": ["sgtool.exe", "sogoucloud.exe", "biz_helper.exe"],
+      "require_borderless_or_topmost": true,
+      "max_width": 820,
+      "max_height": 620,
+      "action": "close",
+      "allow_terminate_dedicated": true
+    },
+    {
+      "id": "POPUP.2345.MiniPage",
+      "name": "2345 迷你首页 / 看图王 / 好压推广弹窗",
+      "enabled": true,
+      "process_names": ["2345minipage.exe", "2345picnotify.exe", "haozipnotify.exe", "2345explorernews.exe"],
+      "max_width": 960,
+      "max_height": 720,
+      "action": "close",
+      "allow_terminate_dedicated": true
+    },
+    {
+      "id": "POPUP.360.MiniNews",
+      "name": "360 迷你新闻 / 每日推荐独立弹窗",
+      "enabled": true,
+      "process_names": ["360mininews.exe", "360daypop.exe", "360bnews.exe"],
+      "max_width": 960,
+      "max_height": 720,
+      "action": "close",
+      "allow_terminate_dedicated": true
+    },
+    {
+      "id": "POPUP.Ludashi.News",
+      "name": "鲁大师迷你新闻 / 热点推广弹窗",
+      "enabled": true,
+      "process_names": ["ludashinews.exe", "computerznews.exe"],
+      "max_width": 960,
+      "max_height": 720,
+      "action": "close",
+      "allow_terminate_dedicated": true
+    },
+    {
+      "id": "POPUP.DriverWizard.News",
+      "name": "驱动精灵 / 驱动人生新闻推广弹窗",
+      "enabled": true,
+      "process_names": ["dgnews.exe", "dtlnews.exe", "dgenews.exe"],
+      "max_width": 960,
+      "max_height": 720,
+      "action": "close",
+      "allow_terminate_dedicated": true
+    },
+    {
+      "id": "POPUP.Media.MiniNews",
+      "name": "迅雷 / 爱奇艺 / 搜狐 / 腾讯迷你首页广告",
+      "enabled": true,
+      "process_names": ["xlmininews.exe", "qynews.exe", "shmininews.exe", "qqmininews.exe", "mininews.exe"],
+      "max_width": 960,
+      "max_height": 720,
+      "action": "close",
+      "allow_terminate_dedicated": true
+    },
+    {
+      "id": "POPUP.Kuaizip.News",
+      "name": "快压新闻 / 推广推送弹窗",
+      "enabled": true,
+      "process_names": ["kznews.exe", "kuaizipupdate.exe", "kzreport.exe"],
+      "max_width": 920,
+      "max_height": 680,
+      "action": "close",
+      "allow_terminate_dedicated": true
+    },
+    {
+      "id": "POPUP.Huabao.ScreenAd",
+      "name": "流氓画报 / 锁屏桌面推广弹窗",
+      "enabled": true,
+      "process_names": ["kantu365huabao.exe", "365kantuscreen.exe", "huabaopop.exe"],
+      "action": "close",
+      "allow_terminate_dedicated": true
+    }
+  ]
+}

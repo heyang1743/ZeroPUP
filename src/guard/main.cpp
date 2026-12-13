@@ -22,6 +22,7 @@
 #include "guard/registry_monitor.h"
 #include "guard/rpc_server.h"
 #include "guard/service_host.h"
+#include "guard/win32_auth_dialog.h"
 #include "ui_hash_pin.h"
 
 #include <windows.h>
@@ -41,7 +42,7 @@ namespace zeropup {
 
 namespace {
 
-constexpr const char *kAppVersion = "1.1.7.1";
+constexpr const char *kAppVersion = "1.1.7.3";
 
 std::unordered_set<std::wstring> queryLoadedKernelDriverPathsLower()
 {
@@ -200,6 +201,13 @@ public:
         m_rebootTracker.load(m_rebootLedgerPath);
         reconcilePostRebootOnStartup();
 
+        // v1.1.7.3 SYSTEM-locked Popup Blocker user rules vault
+        m_popupUserRulesPath = (std::filesystem::path(m_dataDir) / L"popup_user_rules.json").wstring();
+        if (!std::filesystem::exists(m_popupUserRulesPath)) {
+            writeFileUtf8Atomic(m_popupUserRulesPath,
+                    "{\"schema\":\"zeropup_popup_user_state_v1\",\"payload\":{\"version\":1,\"user_rules\":[],\"disabled_builtin_ids\":[],\"allow_rules\":[]}}\n");
+        }
+
         TrustedClientBaseline clientBaseline;
         clientBaseline.expectedGuardPath = normalizePath(
                 (std::filesystem::path(m_installDir) / L"ZeroPUPGuard.exe").wstring());
@@ -214,11 +222,23 @@ public:
             clientBaseline.expectedUiSha256 = sha256File(clientBaseline.expectedUiPath);
             m_uiHashCompileTimePinned = false;
         }
+        clientBaseline.expectedPopupBlockerPath = normalizePath(
+                (std::filesystem::path(m_installDir) / L"ZeroPUPPopupBlocker.exe").wstring());
+        if (kHasCompileTimePopupBlockerHashPin && kPinnedPopupBlockerSha256
+                && std::strlen(kPinnedPopupBlockerSha256) == 64) {
+            clientBaseline.expectedPopupBlockerSha256 = kPinnedPopupBlockerSha256;
+        } else {
+            clientBaseline.expectedPopupBlockerSha256 = sha256File(clientBaseline.expectedPopupBlockerPath);
+        }
         m_rpc.setTrustedBaseline(clientBaseline);
         logInfo("GuardDaemon", "Sealed trusted RPC client baseline: UI="
                 + (clientBaseline.expectedUiSha256.empty()
                         ? std::string("missing")
                         : clientBaseline.expectedUiSha256.substr(0, 12))
+                + " PopupBlocker="
+                + (clientBaseline.expectedPopupBlockerSha256.empty()
+                        ? std::string("missing")
+                        : clientBaseline.expectedPopupBlockerSha256.substr(0, 12))
                 + (m_uiHashCompileTimePinned ? " [compile-time pinned]" : " [runtime fallback]"));
 
         sealAllProtectedFiles();
@@ -356,10 +376,12 @@ private:
         m_integrity.sealFile("trusted_signers.json", (rdir / L"trusted_signers.json").wstring());
         m_integrity.sealFile("driver_baseline.json", (rdir / L"driver_baseline.json").wstring());
         m_integrity.sealFile("vulnerable_drivers.json", (rdir / L"vulnerable_drivers.json").wstring());
+        m_integrity.sealFile("popup_rules.json", (rdir / L"popup_rules.json").wstring());
         m_integrity.sealFile("guard_config.json", m_configPath);
         m_integrity.sealFile("allowlist.json", m_allowlistPath);
         m_integrity.sealFile("tamper_auth.json", m_tamperAuthPath);
         m_integrity.sealFile("pending_reboots.json", m_rebootLedgerPath);
+        m_integrity.sealFile("popup_user_rules.json", m_popupUserRulesPath);
     }
 
     void reconcilePostRebootOnStartup()
@@ -666,7 +688,16 @@ private:
                 || method == "quarantine.list"
                 || method == "allowlist.list"
                 || method == "engines.list"
-                || method == "remediation.listRebootLedger";
+                || method == "remediation.listRebootLedger"
+                || method == "popup.getUserRules";
+    }
+
+    bool isPopupScopedRpcMethod(const std::string &method) const
+    {
+        return method == "popup.getUserRules"
+                || method == "popup.saveUserRules"
+                || method == "popup.terminateElevatedAd"
+                || method == "popup.fixToastVisibility";
     }
 
     bool requiresChallengeAuth() const
@@ -715,12 +746,13 @@ private:
     minijson::Value handleRpc(const std::string &method, const minijson::Value &params,
             const RpcCallerIdentity &caller, int &errCode, std::string &errMsg)
     {
-        // v1.1.5 Layer 1 Zero-Trust Gate: In service mode, ALL mutating / security RPCs
-        // MUST originate from the verified ZeroPUPUI.exe or ZeroPUPGuard.exe inside InstallDir
-        // with matching sealed SHA-256 baseline. External processes/scripts are hard-rejected!
+        // v1.1.5 / v1.1.7.3 Layer 1 Zero-Trust Gate: In service mode, ALL mutating / security RPCs
+        // MUST originate from verified ZeroPUP binaries inside InstallDir with sealed SHA-256.
+        // ZeroPUPPopupBlocker.exe is granted LEAST-PRIVILEGE access strictly to popup.* RPCs only!
         if (m_serviceMode && !isReadOnlyRpcMethod(method)) {
-            const bool trustedCaller = caller.isTrustedUi || caller.isTrustedGuard;
-            if (!trustedCaller) {
+            const bool trustedFull = caller.isTrustedUi || caller.isTrustedGuard;
+            const bool trustedPopupOnly = caller.isTrustedPopupBlocker && isPopupScopedRpcMethod(method);
+            if (!trustedFull && !trustedPopupOnly) {
                 errCode = -32003;
                 errMsg = "Untrusted RPC client rejected by ZeroPUP Self-Defense";
                 recordUnauthorizedRpcTamper("untrusted_rpc_client", method, caller,
@@ -735,6 +767,7 @@ private:
             res.set("version", kAppVersion);
             res.set("service_installed", isServiceInstalled());
             res.set("service_running", isServiceRunning());
+            res.set("service_exe_dir", wideToUtf8(m_installDir));
             res.set("elevated", isProcessElevated());
             res.set("data_dir", wideToUtf8(m_dataDir));
             res.set("rules_dir", wideToUtf8(m_rulesDir));
@@ -1436,6 +1469,137 @@ private:
             return res;
         }
 
+        // v1.1.7.3 Zero-UAC Popup Blocker privileged backend RPCs (least-privilege scoped)
+        if (method == "popup.getUserRules") {
+            std::string raw;
+            readFileUtf8(m_popupUserRulesPath, raw);
+            minijson::Value res = minijson::Value::object();
+            res.set("json", raw);
+            return res;
+        }
+
+        if (method == "popup.saveUserRules") {
+            const std::string raw = params.get("json").asString();
+            minijson::Value parsed;
+            if (raw.empty() || raw.size() > 2 * 1024 * 1024
+                    || !minijson::parse(raw, parsed) || !parsed.isObject()) {
+                errCode = -32602;
+                errMsg = "Invalid popup user rules JSON payload";
+                return minijson::Value::object();
+            }
+            {
+                std::lock_guard<std::mutex> iLock(m_integrityOpMutex);
+                if (!writeFileUtf8Atomic(m_popupUserRulesPath, raw)) {
+                    errCode = -32008;
+                    errMsg = "Failed to persist popup_user_rules.json";
+                    return minijson::Value::object();
+                }
+                m_integrity.refreshSeal("popup_user_rules.json");
+            }
+            minijson::Value res = minijson::Value::object();
+            res.set("ok", true);
+            return res;
+        }
+
+        if (method == "popup.terminateElevatedAd") {
+            const DWORD targetPid = static_cast<DWORD>(params.get("pid").asInt64(0));
+            const std::string ruleId = params.get("rule_id").asString();
+            if (targetPid == 0 || targetPid == GetCurrentProcessId() || targetPid == caller.pid) {
+                errCode = -32602;
+                errMsg = "Invalid target PID";
+                return minijson::Value::object();
+            }
+            HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                    FALSE, targetPid);
+            if (!hProc) {
+                errCode = -32009;
+                errMsg = "Unable to open target process";
+                return minijson::Value::object();
+            }
+            std::wstring imgPath;
+            {
+                std::wstring buf(1024, L'\0');
+                DWORD len = static_cast<DWORD>(buf.size());
+                if (QueryFullProcessImageNameW(hProc, 0, buf.data(), &len) && len > 0) {
+                    buf.resize(len);
+                    imgPath = normalizePath(buf);
+                }
+            }
+            const std::wstring lowerPath = toLowerWide(imgPath);
+            const std::wstring lowerInstall = toLowerWide(m_installDir);
+            std::string procNameLower;
+            if (!imgPath.empty()) {
+                procNameLower = toLowerAscii(wideToUtf8(std::filesystem::path(imgPath).filename().wstring()));
+            }
+
+            // Secondary server-side safety guardrail: never terminate OS / shell / ZeroPUP / main office or browser hosts
+            static const std::unordered_set<std::string> kNeverKill = {
+                "explorer.exe", "dwm.exe", "csrss.exe", "winlogon.exe", "lsass.exe", "services.exe",
+                "svchost.exe", "taskmgr.exe", "conhost.exe", "cmd.exe", "powershell.exe",
+                "zeropupguard.exe", "zeropupui.exe", "zeropuppopupblocker.exe",
+                "wps.exe", "et.exe", "wpp.exe", "winword.exe", "excel.exe", "powerpnt.exe",
+                "chrome.exe", "msedge.exe", "firefox.exe", "wechat.exe", "weixin.exe", "qq.exe"
+            };
+            const bool blockedTarget = imgPath.empty()
+                    || isUnderWindowsSystemDir(imgPath)
+                    || (!lowerInstall.empty() && lowerPath.starts_with(lowerInstall))
+                    || kNeverKill.count(procNameLower) > 0;
+            if (blockedTarget) {
+                CloseHandle(hProc);
+                errCode = -32003;
+                errMsg = "Refused to terminate protected/system/main-host process";
+                return minijson::Value::object();
+            }
+
+            const BOOL okTerm = TerminateProcess(hProc, 0);
+            CloseHandle(hProc);
+            if (!okTerm) {
+                errCode = -32009;
+                errMsg = "TerminateProcess failed";
+                return minijson::Value::object();
+            }
+            logInfo("PopupBackend", "Terminated elevated popup helper PID=" + std::to_string(targetPid)
+                    + " (" + procNameLower + ") via rule " + ruleId);
+            minijson::Value res = minijson::Value::object();
+            res.set("ok", true);
+            return res;
+        }
+
+        if (method == "popup.fixToastVisibility") {
+            const std::string appIdUtf8 = params.get("app_id").asString();
+            if (appIdUtf8.empty() || appIdUtf8.size() > 256
+                    || appIdUtf8.find('\\') != std::string::npos
+                    || appIdUtf8.find('/') != std::string::npos
+                    || appIdUtf8.find("..") != std::string::npos) {
+                errCode = -32602;
+                errMsg = "Invalid AppUserModelId";
+                return minijson::Value::object();
+            }
+            const std::wstring subKey = L"SOFTWARE\\Classes\\AppUserModelId\\" + utf8ToWide(appIdUtf8);
+            HKEY hKey = nullptr;
+            bool fixed = false;
+            if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, subKey.c_str(), 0,
+                        KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, &hKey) == ERROR_SUCCESS
+                    && hKey) {
+                DWORD type = 0, val = 1, cb = sizeof(DWORD);
+                if (RegQueryValueExW(hKey, L"ShowInSettings", nullptr, &type,
+                            reinterpret_cast<LPBYTE>(&val), &cb) == ERROR_SUCCESS
+                        && type == REG_DWORD && val == 0) {
+                    DWORD one = 1;
+                    if (RegSetValueExW(hKey, L"ShowInSettings", 0, REG_DWORD,
+                                reinterpret_cast<const BYTE *>(&one), sizeof(one)) == ERROR_SUCCESS) {
+                        fixed = true;
+                        logInfo("PopupBackend", "Restored HKLM ShowInSettings=1 for Toast AppId: " + appIdUtf8);
+                    }
+                }
+                RegCloseKey(hKey);
+            }
+            minijson::Value res = minijson::Value::object();
+            res.set("ok", true);
+            res.set("fixed_hklm", fixed);
+            return res;
+        }
+
         errCode = -32601;
         errMsg = "Unknown RPC method: " + method;
         return minijson::Value::object();
@@ -1452,6 +1616,7 @@ private:
     std::wstring m_allowlistPath;
     std::wstring m_tamperAuthPath;
     std::wstring m_rebootLedgerPath;
+    std::wstring m_popupUserRulesPath;
 
     RuleStore m_rules;
     Allowlist m_allowlist;
@@ -1631,8 +1796,228 @@ int runSafeModeReset()
     return 0;
 }
 
-int runCliQuickScan()
+std::string queryOsVersionString()
 {
+    using RtlGetNtVersionNumbersFn = void(WINAPI *)(LPDWORD, LPDWORD, LPDWORD);
+    HMODULE hNt = GetModuleHandleW(L"ntdll.dll");
+    if (hNt) {
+        auto fn = reinterpret_cast<RtlGetNtVersionNumbersFn>(
+                GetProcAddress(hNt, "RtlGetNtVersionNumbers"));
+        if (fn) {
+            DWORD major = 0, minor = 0, build = 0;
+            fn(&major, &minor, &build);
+            build &= 0x0FFFFFFF;
+            std::string label;
+            if (major == 6 && minor == 1) label = "Windows 7 / Server 2008 R2";
+            else if (major == 6 && minor == 2) label = "Windows 8 / Server 2012";
+            else if (major == 6 && minor == 3) label = "Windows 8.1 / Server 2012 R2";
+            else if (major == 10 && build >= 22000) label = "Windows 11";
+            else if (major == 10) label = "Windows 10";
+            else label = "Windows";
+            return label + " (" + std::to_string(major) + "." + std::to_string(minor)
+                    + ", Build " + std::to_string(build) + ")";
+        }
+    }
+    return "Windows (unknown build)";
+}
+
+int runStatusCli()
+{
+    const bool svcInstalled = isServiceInstalled();
+    const bool svcRunning = isServiceRunning();
+    std::cout << "==========================================================\n"
+              << "  ZeroPUP Guard CLI v" << kAppVersion << "\n"
+              << "==========================================================\n"
+              << "  OS Version        : " << queryOsVersionString() << "\n"
+              << "  Elevated (Admin)  : " << (isProcessElevated() ? "Yes" : "No") << "\n"
+              << "  Windows Safe Mode : " << (TamperAuth::isWindowsSafeMode() ? "Yes" : "No") << "\n"
+              << "  Service Installed : " << (svcInstalled ? "Yes (ZeroPUPGuardSvc)" : "No") << "\n"
+              << "  Service Running   : " << (svcRunning ? "Yes" : "No") << "\n";
+
+    minijson::Value st;
+    std::string err;
+    if (svcRunning && callGuardPipeOnce("status.get", minijson::Value::object(), st, err)) {
+        std::cout << "  Real-Time Guard   : "
+                  << (st.get("protection_enabled").asBool(false) ? "ACTIVE" : "PAUSED/OFF") << "\n"
+                  << "  Self-Defense      : "
+                  << (st.get("self_defense_enabled").asBool(false) ? "LOCKED" : "OFF/UNLOCKED") << "\n"
+                  << "  Tamper PIN        : "
+                  << (st.get("pin_configured").asBool(false) ? "Configured" : "Not set (anti-OCR captcha only)") << "\n"
+                  << "  PUP Rules Loaded  : " << st.get("pup_rules_count").asInt(0)
+                  << " (Updated: " << st.get("rules_updated_at").asString("unknown") << ")\n"
+                  << "  Quarantine Items  : " << st.get("quarantine_count").asInt(0) << "\n"
+                  << "  Pending Reboots   : " << st.get("pending_reboot_ledger_count").asInt(0) << "\n"
+                  << "  Data Directory    : " << st.get("data_dir").asString() << "\n"
+                  << "  Rules Directory   : " << st.get("rules_dir").asString() << "\n";
+    } else {
+        RuleStore rules;
+        std::string rerr;
+        rules.loadFromDirectory(getRulesDir(), rerr);
+        auto snap = rules.snapshot();
+        const int ruleCount = static_cast<int>(snap.pupSigners.size() + snap.pupMetadata.size()
+                + snap.persistencePatterns.size() + snap.byovdDrivers.size()
+                + snap.pupDriverSigners.size());
+        QuarantineVault qv;
+        qv.init((std::filesystem::path(getDataDir()) / L"Quarantine").wstring());
+        std::cout << "  Mode              : Standalone / Offline (service not running)\n"
+                  << "  PUP Rules Loaded  : " << ruleCount
+                  << " (Updated: " << (snap.updatedAt.empty() ? "unknown" : snap.updatedAt) << ")\n"
+                  << "  Quarantine Items  : " << qv.list().size() << "\n"
+                  << "  Data Directory    : " << wideToUtf8(getDataDir()) << "\n"
+                  << "  Rules Directory   : " << wideToUtf8(getRulesDir()) << "\n";
+    }
+    std::cout << "==========================================================\n";
+    return 0;
+}
+
+int runQuarantineListCli()
+{
+    minijson::Value res;
+    std::string err;
+    if (isServiceRunning() && callGuardPipeOnce("quarantine.list", minijson::Value::object(), res, err)) {
+        const auto &items = res.get("items").asArray();
+        std::cout << "Quarantine Vault (" << items.size() << " item(s)) [via ZeroPUPGuardSvc]:\n";
+        for (size_t i = 0; i < items.size(); ++i) {
+            const auto &it = items[i];
+            std::cout << "  [" << (i + 1) << "] ID=" << it.get("id").asString()
+                      << " | " << it.get("display_name").asString()
+                      << " | " << it.get("rule_id").asString()
+                      << " | " << it.get("timestamp").asString()
+                      << "\n      Original: " << it.get("original_path").asString() << "\n";
+        }
+        return 0;
+    }
+
+    QuarantineVault qv;
+    qv.init((std::filesystem::path(getDataDir()) / L"Quarantine").wstring());
+    const auto items = qv.list();
+    std::cout << "Quarantine Vault (" << items.size() << " item(s)):\n";
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto &q = items[i];
+        std::cout << "  [" << (i + 1) << "] ID=" << q.id
+                  << " | " << q.displayName
+                  << " | " << q.ruleId
+                  << " | " << q.timestamp
+                  << "\n      Original: " << q.originalPathUtf8 << "\n";
+    }
+    return 0;
+}
+
+int runQuarantineRestoreCli(const std::string &id)
+{
+    if (id.empty()) {
+        std::cerr << "Error: --quarantine-restore requires a Quarantine ID.\n";
+        return 1;
+    }
+    if (isServiceRunning()) {
+        minijson::Value params = minijson::Value::object();
+        params.set("id", id);
+        params.set("also_allowlist", false);
+        minijson::Value res;
+        std::string err;
+        if (callGuardPipeOnce("quarantine.restore", params, res, err)) {
+            std::cout << "Restored quarantine item '" << id << "' successfully [via ZeroPUPGuardSvc].\n";
+            return 0;
+        }
+        std::cerr << "Quarantine restore via service failed: " << err << "\n";
+        return 1;
+    }
+
+    QuarantineVault qv;
+    qv.init((std::filesystem::path(getDataDir()) / L"Quarantine").wstring());
+    std::string err;
+    QuarantineEntry restored;
+    if (!qv.restore(id, err, &restored)) {
+        std::cerr << "Quarantine restore failed: " << err << "\n";
+        return 1;
+    }
+    std::cout << "Restored '" << restored.displayName << "' -> " << restored.originalPathUtf8 << "\n";
+    return 0;
+}
+
+int runCliScan(const std::vector<std::wstring> &customPaths, bool cleanMode, bool autoYes)
+{
+    const bool isCustom = !customPaths.empty();
+
+    // When cleaning while ZeroPUPGuardSvc is running, execute via authenticated RPC so LocalSystem
+    // can write to hardened Quarantine / HKLM / Services without NTFS Self-Defense ACL conflicts.
+    if (cleanMode && isServiceRunning()) {
+        minijson::Value startParams = minijson::Value::object();
+        startParams.set("mode", isCustom ? "custom_path" : "quick_pup");
+        if (isCustom) {
+            minijson::Value arr = minijson::Value::array();
+            for (const auto &p : customPaths) {
+                arr.push(wideToUtf8(p));
+            }
+            startParams.set("paths", std::move(arr));
+        }
+        minijson::Value startRes;
+        std::string err;
+        if (callGuardPipeOnce("scan.start", startParams, startRes, err)) {
+            minijson::Value res;
+            for (;;) {
+                Sleep(150);
+                if (!callGuardPipeOnce("scan.getResults", minijson::Value::object(), res, err)) {
+                    std::cerr << "Failed to query scan progress from service: " << err << "\n";
+                    return 1;
+                }
+                if (!res.get("progress").get("running").asBool(false)) {
+                    break;
+                }
+            }
+            const auto &prog = res.get("progress");
+            const auto &hits = res.get("hits").asArray();
+            std::cout << "ZeroPUP " << (isCustom ? "Custom Path" : "Quick PUP")
+                      << " Scan complete [via service]: scanned="
+                      << prog.get("scanned_items").asInt(0)
+                      << " detections=" << hits.size() << "\n";
+            minijson::Value hitIds = minijson::Value::array();
+            for (size_t i = 0; i < hits.size(); ++i) {
+                const auto &h = hits[i];
+                std::cout << "  [" << (i + 1) << "] [" << h.get("target_kind").asString() << "] "
+                          << h.get("display_name").asString()
+                          << " | " << h.get("rule_id").asString()
+                          << " | " << h.get("evidence").asString() << "\n";
+                hitIds.push(h.get("id").asString());
+            }
+            if (hits.empty()) {
+                return 0;
+            }
+            if (!autoYes) {
+                std::cout << "\nConfirm remediation of " << hits.size()
+                          << " detection(s)? (Files are safely backed up to Quarantine) [y/N]: ";
+                std::string ans;
+                std::getline(std::cin, ans);
+                if (ans.empty() || (ans[0] != 'y' && ans[0] != 'Y')) {
+                    std::cout << "Remediation cancelled by user.\n";
+                    return 0;
+                }
+            }
+            minijson::Value remParams = minijson::Value::object();
+            remParams.set("hit_ids", std::move(hitIds));
+            minijson::Value remRes;
+            if (!callGuardPipeOnce("remediate.apply", remParams, remRes, err)) {
+                std::cerr << "Remediation RPC failed: " << err << "\n";
+                return 1;
+            }
+            for (const auto &item : remRes.get("results").asArray()) {
+                const bool ok = item.get("success").asBool(false);
+                std::cout << (ok ? "  [OK] " : "  [FAIL] ") << item.get("summary").asString();
+                const std::string qid = item.get("quarantine_id").asString();
+                if (!qid.empty()) std::cout << " (Quarantine ID: " << qid << ")";
+                if (item.get("reboot_required").asBool(false)) std::cout << " [REBOOT REQUIRED]";
+                std::cout << "\n";
+            }
+            std::cout << "Remediation finished: succeeded=" << remRes.get("succeeded").asInt(0)
+                      << "/" << hits.size() << "\n";
+            return 0;
+        }
+        std::cerr << "Unable to delegate cleanup to running ZeroPUPGuardSvc (" << err << ").\n"
+                  << "Please run ZeroPUPGuard.exe from the installed service directory as Administrator.\n";
+        return 1;
+    }
+
+    // Standalone / offline mode (also used for fast read-only --scan-cli / --scan-path)
     RuleStore rules;
     std::string err;
     rules.loadFromDirectory(getRulesDir(), err);
@@ -1642,20 +2027,150 @@ int runCliQuickScan()
     ScanManager scanner(engines);
 
     std::atomic<bool> done { false };
-    scanner.startQuickPupScan([&](const ScanProgress &p) {
+    auto progressCb = [&](const ScanProgress &p) {
         if (!p.running) done.store(true);
-    });
+    };
+    const bool started = isCustom
+            ? scanner.startCustomPathScan(customPaths, progressCb)
+            : scanner.startQuickPupScan(progressCb);
+    if (!started) {
+        std::cerr << "Failed to start scan.\n";
+        return 1;
+    }
     while (!done.load()) {
         Sleep(50);
     }
     auto p = scanner.progress();
     auto hits = scanner.results();
-    std::cout << "ZeroPUP Quick PUP Scan complete: scanned=" << p.scannedItems
+    std::cout << "ZeroPUP " << (isCustom ? "Custom Path" : "Quick PUP")
+              << " Scan complete: scanned=" << p.scannedItems
               << " detections=" << hits.size() << "\n";
-    for (const auto &h : hits) {
-        std::cout << "  [" << targetKindToString(h.targetKind) << "] "
+    for (size_t i = 0; i < hits.size(); ++i) {
+        const auto &h = hits[i];
+        std::cout << "  [" << (i + 1) << "] [" << targetKindToString(h.targetKind) << "] "
                   << h.displayName << " | " << h.ruleId << " | " << h.evidence << "\n";
     }
+
+    if (!cleanMode || hits.empty()) {
+        return 0;
+    }
+
+    if (!isProcessElevated()) {
+        std::cerr << "Warning: Running without Administrator privileges; system services/drivers/HKLM cleanup may fail.\n";
+    }
+    if (!autoYes) {
+        std::cout << "\nConfirm remediation of " << hits.size()
+                  << " detection(s)? (Files are safely backed up to Quarantine) [y/N]: ";
+        std::string ans;
+        std::getline(std::cin, ans);
+        if (ans.empty() || (ans[0] != 'y' && ans[0] != 'Y')) {
+            std::cout << "Remediation cancelled by user.\n";
+            return 0;
+        }
+    }
+
+    QuarantineVault qv;
+    qv.init((std::filesystem::path(getDataDir()) / L"Quarantine").wstring());
+    Cleaner cleaner(qv);
+    int succeeded = 0;
+    bool anyReboot = false;
+    for (const auto &h : hits) {
+        auto r = cleaner.remediate(h);
+        if (r.success) ++succeeded;
+        if (r.rebootRequired) anyReboot = true;
+        std::cout << (r.success ? "  [OK] " : "  [FAIL] ") << r.summary;
+        if (!r.quarantineId.empty()) std::cout << " (Quarantine ID: " << r.quarantineId << ")";
+        if (r.rebootRequired) std::cout << " [REBOOT REQUIRED]";
+        std::cout << "\n";
+    }
+    std::cout << "Remediation finished: succeeded=" << succeeded << "/" << hits.size() << "\n";
+    if (anyReboot) {
+        std::cout << "One or more stubborn items were scheduled for boot-time removal. Please restart Windows.\n";
+    }
+    return 0;
+}
+
+int runInteractiveStopService()
+{
+    if (!isServiceRunning()) {
+        std::cout << "ZeroPUPGuardSvc is already stopped.\n";
+        return 0;
+    }
+
+    if (runCheckSelfDefense() == 0) {
+        std::string ticket, authErr;
+        if (!runWin32ChallengeDialog(
+                "stop_service",
+                L"ZeroPUP 安全验证 — 停止后台守护服务",
+                L"正在请求停止 ZeroPUPGuardSvc 后台实时守护服务。\n"
+                L"为防止流氓软件静默关闭保护，请输入下方 6 位动态验证码以确认本人操作：",
+                callGuardPipeOnce, ticket, authErr)) {
+            std::cerr << "Interactive verification aborted: " << authErr << "\n";
+            return 1;
+        }
+        minijson::Value params = minijson::Value::object();
+        params.set("auth_ticket", ticket);
+        minijson::Value res;
+        std::string rpcErr;
+        if (!callGuardPipeOnce("security.stopService", params, res, rpcErr)) {
+            std::cerr << "Service stop rejected: " << rpcErr << "\n";
+            return 1;
+        }
+        for (int i = 0; i < 40; ++i) {
+            Sleep(150);
+            if (!isServiceRunning()) break;
+        }
+        if (isServiceRunning()) {
+            std::string stopErr;
+            stopWindowsService(stopErr);
+        }
+    } else {
+        std::string stopErr;
+        if (!stopWindowsService(stopErr)) {
+            std::cerr << "Stop service failed: " << stopErr << "\n";
+            return 1;
+        }
+    }
+
+    if (isRunningFromProgramFiles()) {
+        SelfDefense::setDirectoryHardened(getExecutableDir(), false, true, nullptr);
+    }
+    SelfDefense::setDirectoryHardened(getDataDir(), false, false, nullptr);
+    std::cout << "ZeroPUPGuardSvc stopped cleanly.\n";
+    return 0;
+}
+
+int runInteractiveUninstallService()
+{
+    if (isServiceRunning() && runCheckSelfDefense() == 0) {
+        std::string ticket, authErr;
+        if (!runWin32ChallengeDialog(
+                "maintenance_unlock",
+                L"ZeroPUP 安全验证 — 卸载后台守护服务",
+                L"正在请求卸载 ZeroPUPGuardSvc 服务并解除自保护目录锁。\n"
+                L"为防止流氓软件静默卸载保护，请输入下方 6 位动态验证码以确认本人操作：",
+                callGuardPipeOnce, ticket, authErr)) {
+            std::cerr << "Interactive verification aborted: " << authErr << "\n";
+            return 1;
+        }
+        if (runPrepareMaintenance(true, ticket) != 0) {
+            std::cerr << "Maintenance unlock failed.\n";
+            return 1;
+        }
+    } else if (isServiceRunning()) {
+        runPrepareMaintenance(true, {});
+    }
+
+    std::string err;
+    if (!uninstallWindowsService(err)) {
+        std::cerr << "Uninstall service failed: " << err << "\n";
+        return 1;
+    }
+    if (isRunningFromProgramFiles()) {
+        SelfDefense::setDirectoryHardened(getExecutableDir(), false, true, nullptr);
+    }
+    SelfDefense::setDirectoryHardened(getDataDir(), false, false, nullptr);
+    std::cout << "ZeroPUPGuardSvc uninstalled and directory locks released.\n";
     return 0;
 }
 
@@ -1681,25 +2196,49 @@ int wmain(int argc, wchar_t *argv[])
     bool serviceMode = false;
     bool debugForeground = false;
     bool cliScan = false;
+    bool cliScanClean = false;
+    bool cliAutoYes = false;
+    bool cliStatus = false;
+    bool cliQuarantineList = false;
+    bool cliQuarantineRestore = false;
     bool installSvc = false;
     bool uninstallSvc = false;
+    bool interactiveUninstallSvc = false;
     bool startSvc = false;
     bool stopSvc = false;
+    bool interactiveStopSvc = false;
     bool prepareMaint = false;
     bool disableSelfDef = false;
     bool checkSelfDef = false;
     bool safeModeReset = false;
     std::string cliTicket;
+    std::string cliRestoreId;
+    std::vector<std::wstring> cliScanPaths;
 
     for (int i = 1; i < argc; ++i) {
         std::wstring arg(argv[i]);
         if (arg == L"--service") serviceMode = true;
         else if (arg == L"--debug-foreground") debugForeground = true;
         else if (arg == L"--scan-cli") cliScan = true;
+        else if (arg == L"--scan-clean") { cliScan = true; cliScanClean = true; }
+        else if (arg == L"--clean") cliScanClean = true;
+        else if (arg == L"--yes" || arg == L"-y") cliAutoYes = true;
+        else if (arg == L"--scan-path" && i + 1 < argc) {
+            cliScan = true;
+            cliScanPaths.push_back(zeropup::normalizePath(argv[++i]));
+        }
+        else if (arg == L"--status-cli") cliStatus = true;
+        else if (arg == L"--quarantine-list") cliQuarantineList = true;
+        else if (arg == L"--quarantine-restore" && i + 1 < argc) {
+            cliQuarantineRestore = true;
+            cliRestoreId = zeropup::wideToUtf8(argv[++i]);
+        }
         else if (arg == L"--install-service") installSvc = true;
         else if (arg == L"--uninstall-service") uninstallSvc = true;
+        else if (arg == L"--interactive-uninstall-service") interactiveUninstallSvc = true;
         else if (arg == L"--start-service") startSvc = true;
         else if (arg == L"--stop-service") stopSvc = true;
+        else if (arg == L"--interactive-stop-service") interactiveStopSvc = true;
         else if (arg == L"--prepare-maintenance") prepareMaint = true;
         else if (arg == L"--disable-self-defense") disableSelfDef = true;
         else if (arg == L"--check-self-defense") checkSelfDef = true;
@@ -1709,8 +2248,17 @@ int wmain(int argc, wchar_t *argv[])
         }
     }
 
+    if (cliStatus) {
+        return zeropup::runStatusCli();
+    }
+    if (cliQuarantineList) {
+        return zeropup::runQuarantineListCli();
+    }
+    if (cliQuarantineRestore) {
+        return zeropup::runQuarantineRestoreCli(cliRestoreId);
+    }
     if (cliScan) {
-        return zeropup::runCliQuickScan();
+        return zeropup::runCliScan(cliScanPaths, cliScanClean, cliAutoYes);
     }
     if (checkSelfDef) {
         return zeropup::runCheckSelfDefense();
@@ -1723,6 +2271,12 @@ int wmain(int argc, wchar_t *argv[])
     }
     if (disableSelfDef) {
         return zeropup::runDisableSelfDefense(cliTicket);
+    }
+    if (interactiveStopSvc) {
+        return zeropup::runInteractiveStopService();
+    }
+    if (interactiveUninstallSvc) {
+        return zeropup::runInteractiveUninstallService();
     }
 
     std::string err;

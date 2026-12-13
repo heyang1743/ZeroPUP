@@ -22,6 +22,7 @@ struct RpcCallerIdentity {
     bool isAdmin = false;
     bool isTrustedUi = false;
     bool isTrustedGuard = false;
+    bool isTrustedPopupBlocker = false;
 };
 
 struct TrustedClientBaseline {
@@ -29,6 +30,8 @@ struct TrustedClientBaseline {
     std::string expectedUiSha256;
     std::wstring expectedGuardPath;
     std::string expectedGuardSha256;
+    std::wstring expectedPopupBlockerPath;
+    std::string expectedPopupBlockerSha256;
 };
 
 class RpcServer

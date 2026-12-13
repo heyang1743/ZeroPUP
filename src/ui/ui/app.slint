@@ -58,7 +58,7 @@ export component AppWindow inherits Window {
     in-out property <bool> is-maximized: false;
     in-out property <int> active-page: 0;
     in-out property <bool> sidebar-collapsed: false;
-    in property <string> app-version: "1.1.7.1";
+    in property <string> app-version: "1.1.7.3";
     in property <bool> connected: false;
     in property <bool> service-installed: false;
     in property <bool> service-running: false;
@@ -189,6 +189,7 @@ export component AppWindow inherits Window {
     callback add-watched-dir(string);
     callback remove-watched-dir(int);
     callback refresh-events();
+    callback open-popup-blocker();
 
     callback refresh-quarantine();
     callback restore-quarantine(string, bool);
@@ -662,6 +663,7 @@ export component AppWindow inherits Window {
                         add-watched-dir(d) => { root.add-watched-dir(d); }
                         remove-watched-dir(idx) => { root.remove-watched-dir(idx); }
                         refresh-events => { root.refresh-events(); }
+                        open-popup-blocker => { root.open-popup-blocker(); }
                     }
 
                     if root.active-page == 3 : QuarantinePage {

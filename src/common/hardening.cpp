@@ -8,16 +8,29 @@ bool applyProcessHardening()
 {
     // Restrict implicit DLL search to application dir + System32 (defeats CWD DLL hijacking)
     SetDllDirectoryW(L"");
-    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+    if (hKernel32) {
+        using SetDefaultDllDirectoriesFn = BOOL(WINAPI *)(DWORD);
+        if (auto fnSetDefault = reinterpret_cast<SetDefaultDllDirectoriesFn>(
+                    GetProcAddress(hKernel32, "SetDefaultDllDirectories"))) {
+            fnSetDefault(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        }
+    }
 
     // Terminate immediately on heap corruption
     HeapSetInformation(nullptr, HeapEnableTerminationOnCorruption, nullptr, 0);
 
-    // Disable remote/low-mandatory image loads
-    PROCESS_MITIGATION_IMAGE_LOAD_POLICY imgPolicy {};
-    imgPolicy.NoRemoteImages = 1;
-    imgPolicy.NoLowMandatoryLabelImages = 1;
-    SetProcessMitigationPolicy(ProcessImageLoadPolicy, &imgPolicy, sizeof(imgPolicy));
+    // Disable remote/low-mandatory image loads (Win8+ dynamic call for Windows 7 SP1 compatibility)
+    if (hKernel32) {
+        using SetProcessMitigationPolicyFn = BOOL(WINAPI *)(PROCESS_MITIGATION_POLICY, PVOID, SIZE_T);
+        if (auto fnMit = reinterpret_cast<SetProcessMitigationPolicyFn>(
+                    GetProcAddress(hKernel32, "SetProcessMitigationPolicy"))) {
+            PROCESS_MITIGATION_IMAGE_LOAD_POLICY imgPolicy {};
+            imgPolicy.NoRemoteImages = 1;
+            imgPolicy.NoLowMandatoryLabelImages = 1;
+            fnMit(ProcessImageLoadPolicy, &imgPolicy, sizeof(imgPolicy));
+        }
+    }
 
     return true;
 }

@@ -128,6 +128,13 @@ RpcCallerIdentity RpcServer::inspectPipeCaller(HANDLE hPipe, const TrustedClient
             id.isTrustedGuard = true;
         }
     }
+    if (!baseline.expectedPopupBlockerPath.empty() && !baseline.expectedPopupBlockerSha256.empty()
+            && !lowerImg.empty() && !lowerHash.empty()) {
+        if (lowerImg == toLowerWide(baseline.expectedPopupBlockerPath)
+                && lowerHash == toLowerAscii(baseline.expectedPopupBlockerSha256)) {
+            id.isTrustedPopupBlocker = true;
+        }
+    }
     return id;
 }
 

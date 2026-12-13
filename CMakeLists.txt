@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(ZeroPUP VERSION 1.1.7.1 LANGUAGES CXX)
+project(ZeroPUP VERSION 1.1.7.3 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -97,10 +97,10 @@ target_link_libraries(zeropup_core PUBLIC
     netapi32
 )
 
-# 3. Native Slint C++20 lightweight desktop UI (ZeroPUPUI.exe)
-# Built BEFORE ZeroPUPGuard so ZeroPUPUI.exe's exact SHA-256 is pinned into ZeroPUPGuard at compile time!
+# 3. Compile-time embedded popup rules baseline + Standalone Pure Win32 Popup Blocker (Win7 SP1 ~ Win11)
 set(ZEROPUP_GENERATED_DIR "${CMAKE_BINARY_DIR}/generated")
 set(ZEROPUP_UI_HASH_HEADER "${ZEROPUP_GENERATED_DIR}/ui_hash_pin.h")
+set(ZEROPUP_EMBEDDED_POPUP_HEADER "${ZEROPUP_GENERATED_DIR}/embedded_popup_rules.h")
 file(MAKE_DIRECTORY "${ZEROPUP_GENERATED_DIR}")
 if (NOT EXISTS "${ZEROPUP_UI_HASH_HEADER}")
     file(WRITE "${ZEROPUP_UI_HASH_HEADER}"
@@ -108,19 +108,77 @@ if (NOT EXISTS "${ZEROPUP_UI_HASH_HEADER}")
 namespace zeropup {
 inline constexpr bool kHasCompileTimeUiHashPin = false;
 inline constexpr const char *kPinnedUiSha256 = \"\";
+inline constexpr bool kHasCompileTimePopupBlockerHashPin = false;
+inline constexpr const char *kPinnedPopupBlockerSha256 = \"\";
 } // namespace zeropup
 ")
 endif()
 
+add_custom_command(
+    OUTPUT "${ZEROPUP_EMBEDDED_POPUP_HEADER}"
+    COMMAND ${CMAKE_COMMAND}
+        -DIN_FILE=${CMAKE_CURRENT_SOURCE_DIR}/rules/popup_rules.json
+        -DOUT_FILE=${ZEROPUP_EMBEDDED_POPUP_HEADER}
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_popup_rules.cmake
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/rules/popup_rules.json"
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_popup_rules.cmake"
+    COMMENT "Embedding rules/popup_rules.json baseline into .rdata header"
+)
+add_custom_target(generate_embedded_popup_rules ALL DEPENDS "${ZEROPUP_EMBEDDED_POPUP_HEADER}")
+
+add_executable(ZeroPUPPopupBlocker WIN32
+    src/popup/main.cpp
+    src/popup/popup_engine.h
+    src/popup/popup_engine.cpp
+    src/popup/popup_monitor.h
+    src/popup/popup_monitor.cpp
+    src/popup/toast_auditor.h
+    src/popup/toast_auditor.cpp
+    src/popup/popup_window.h
+    src/popup/popup_window.cpp
+    src/popup/ZeroPUPPopupBlocker.rc
+    src/popup/ZeroPUPPopupBlocker.exe.manifest
+)
+target_include_directories(ZeroPUPPopupBlocker PRIVATE "${ZEROPUP_GENERATED_DIR}")
+target_link_libraries(ZeroPUPPopupBlocker PRIVATE
+    zeropup_common
+    user32
+    gdi32
+    comctl32
+    comdlg32
+    shell32
+    advapi32
+    ole32
+)
+add_dependencies(ZeroPUPPopupBlocker generate_embedded_popup_rules)
+if (MSVC)
+    target_compile_options(ZeroPUPPopupBlocker PRIVATE $<$<CONFIG:Release>:/guard:cf>)
+    target_link_options(ZeroPUPPopupBlocker PRIVATE
+        $<$<CONFIG:Release>:/GUARD:CF /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /CETCOMPAT>
+    )
+endif()
+
+# 4. Native Slint C++20 lightweight desktop UI (ZeroPUPUI.exe)
+# Built BEFORE ZeroPUPGuard so both ZeroPUPUI.exe and ZeroPUPPopupBlocker.exe SHA-256 are pinned at compile time!
 if (ZEROPUP_BUILD_UI)
     add_subdirectory(src/ui)
     add_custom_target(generate_ui_hash_pin ALL
         COMMAND ${CMAKE_COMMAND}
             -DUI_EXE=$<TARGET_FILE:ZeroPUPUI>
+            -DPOPUP_EXE=$<TARGET_FILE:ZeroPUPPopupBlocker>
             -DOUT_FILE=${ZEROPUP_UI_HASH_HEADER}
             -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_ui_hash.cmake
-        DEPENDS ZeroPUPUI
-        COMMENT "Computing compile-time SHA-256 pin for ZeroPUPUI.exe"
+        DEPENDS ZeroPUPUI ZeroPUPPopupBlocker
+        COMMENT "Computing compile-time SHA-256 pins for ZeroPUPUI.exe and ZeroPUPPopupBlocker.exe"
+    )
+else()
+    add_custom_target(generate_ui_hash_pin ALL
+        COMMAND ${CMAKE_COMMAND}
+            -DPOPUP_EXE=$<TARGET_FILE:ZeroPUPPopupBlocker>
+            -DOUT_FILE=${ZEROPUP_UI_HASH_HEADER}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_ui_hash.cmake
+        DEPENDS ZeroPUPPopupBlocker
+        COMMENT "Computing compile-time SHA-256 pin for ZeroPUPPopupBlocker.exe"
     )
 endif()
 
@@ -137,13 +195,13 @@ add_executable(ZeroPUPGuard
     src/guard/registry_monitor.cpp
     src/guard/rpc_server.h
     src/guard/rpc_server.cpp
+    src/guard/win32_auth_dialog.h
+    src/guard/win32_auth_dialog.cpp
     src/guard/ZeroPUPGuard.rc
 )
 target_include_directories(ZeroPUPGuard PRIVATE "${ZEROPUP_GENERATED_DIR}")
-target_link_libraries(ZeroPUPGuard PRIVATE zeropup_core zeropup_common)
-if (ZEROPUP_BUILD_UI)
-    add_dependencies(ZeroPUPGuard generate_ui_hash_pin)
-endif()
+target_link_libraries(ZeroPUPGuard PRIVATE zeropup_core zeropup_common gdi32)
+add_dependencies(ZeroPUPGuard generate_ui_hash_pin)
 if (MSVC)
     target_compile_options(ZeroPUPGuard PRIVATE $<$<CONFIG:Release>:/guard:cf>)
     target_link_options(ZeroPUPGuard PRIVATE
@@ -157,7 +215,10 @@ add_custom_target(sync_zeropup_rules ALL
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         ${CMAKE_CURRENT_SOURCE_DIR}/rules
         $<TARGET_FILE_DIR:ZeroPUPGuard>/rules
-    COMMENT "Syncing rules/*.json to runtime output directory"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        ${CMAKE_CURRENT_SOURCE_DIR}/deploy/ZeroPUP-Win7-Console.bat
+        $<TARGET_FILE_DIR:ZeroPUPGuard>/ZeroPUP-Win7-Console.bat
+    COMMENT "Syncing rules/*.json and Win7 console script to runtime output directory"
 )
 add_dependencies(ZeroPUPGuard sync_zeropup_rules)
 
@@ -184,13 +245,16 @@ if (ZEROPUP_BUILD_TESTS)
         src/guard/registry_monitor.cpp
         src/guard/rpc_server.h
         src/guard/rpc_server.cpp
+        src/guard/win32_auth_dialog.h
+        src/guard/win32_auth_dialog.cpp
+        src/popup/popup_engine.h
+        src/popup/popup_engine.cpp
+        src/popup/toast_auditor.h
+        src/popup/toast_auditor.cpp
     )
     target_include_directories(zeropup_tests PRIVATE "${ZEROPUP_GENERATED_DIR}")
-    target_link_libraries(zeropup_tests PRIVATE zeropup_core zeropup_common)
+    target_link_libraries(zeropup_tests PRIVATE zeropup_core zeropup_common gdi32)
     target_compile_definitions(zeropup_tests PRIVATE ZEROPUP_SOURCE_RULES_DIR=L"${CMAKE_CURRENT_SOURCE_DIR}/rules")
-    add_dependencies(zeropup_tests sync_zeropup_rules)
-    if (ZEROPUP_BUILD_UI)
-        add_dependencies(zeropup_tests generate_ui_hash_pin)
-    endif()
+    add_dependencies(zeropup_tests sync_zeropup_rules generate_embedded_popup_rules generate_ui_hash_pin)
     add_test(NAME zeropup_tests COMMAND zeropup_tests)
 endif()

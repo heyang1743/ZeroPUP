@@ -2,7 +2,7 @@
 ; Installer-only architecture: installs to Program Files\ZeroPUP + LocalSystem ZeroPUPGuardSvc + ProgramData\ZeroPUP
 
 #ifndef APP_VERSION
-  #define APP_VERSION "1.1.7.1"
+  #define APP_VERSION "1.1.7.3"
 #endif
 
 #ifndef BUILD_DIR
@@ -22,6 +22,7 @@
 #define APP_URL "https://github.com/heyang1743/ZeroPUP"
 #define APP_GUARD_EXE "ZeroPUPGuard.exe"
 #define APP_UI_EXE "ZeroPUPUI.exe"
+#define APP_POPUP_EXE "ZeroPUPPopupBlocker.exe"
 #define APP_SVC_NAME "ZeroPUPGuardSvc"
 
 [Setup]
@@ -39,6 +40,7 @@ DefaultDirName={autopf}\{#APP_NAME}
 DefaultGroupName={#APP_NAME}
 DisableProgramGroupPage=yes
 PrivilegesRequired=admin
+MinVersion=10.0.17763
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir={#OUTPUT_DIR}
@@ -62,6 +64,8 @@ zh_CN.TaskDesktopIcon=创建桌面快捷方式
 en.TaskDesktopIcon=Create a desktop shortcut
 zh_CN.TaskAutoStartUI=开机自动启动托盘界面（后台系统服务始终开机自启）
 en.TaskAutoStartUI=Start tray UI at Windows logon (background service always starts at boot)
+zh_CN.TaskAutoStartPopup=开机自动启动独立垃圾广告弹窗拦截器（免 UAC 托盘常驻）
+en.TaskAutoStartPopup=Start standalone Popup Blocker at logon (zero-UAC tray resident)
 zh_CN.StatusInstallSvc=正在注册并启动 ZeroPUPGuardSvc 系统服务与防篡改加固...
 en.StatusInstallSvc=Registering and starting ZeroPUPGuardSvc with self-defense hardening...
 zh_CN.LaunchUI=立即打开 ZeroPUP 主界面
@@ -76,15 +80,18 @@ en.AuthFailed=ZeroPUP security verification was cancelled or failed. Maintenance
 [Tasks]
 Name: "desktopicon"; Description: "{cm:TaskDesktopIcon}"
 Name: "autostartui"; Description: "{cm:TaskAutoStartUI}"
+Name: "autostartpopup"; Description: "{cm:TaskAutoStartPopup}"
 
 [Files]
 Source: "{#BUILD_DIR}\{#APP_GUARD_EXE}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BUILD_DIR}\{#APP_UI_EXE}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BUILD_DIR}\{#APP_POPUP_EXE}"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#BUILD_DIR}\slint_cpp.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BUILD_DIR}\vcruntime140*.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#BUILD_DIR}\msvcp140*.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#BUILD_DIR}\concrt140.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#BUILD_DIR}\rules\*"; DestDir: "{app}\rules"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#BUILD_DIR}\ZeroPUP-Win7-Console.bat"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.zh-CN.md"; DestDir: "{app}"; Flags: ignoreversion
@@ -95,12 +102,14 @@ Name: "{commonappdata}\{#APP_NAME}"; Flags: uninsneveruninstall
 
 [Icons]
 Name: "{group}\{#APP_NAME}"; Filename: "{app}\{#APP_UI_EXE}"; WorkingDir: "{app}"
+Name: "{group}\{#APP_NAME} 弹窗拦截器"; Filename: "{app}\{#APP_POPUP_EXE}"; WorkingDir: "{app}"
 Name: "{group}\{cm:UninstallProgram,{#APP_NAME}}"; Filename: "{uninstallexe}"
 Name: "{commondesktop}\{#APP_NAME}"; Filename: "{app}\{#APP_UI_EXE}"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Registry]
 ; Optional logon tray UI startup (starts minimized to tray without popping up a window)
 Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "ZeroPUPUI"; ValueData: """{app}\{#APP_UI_EXE}"" --minimized"; Flags: uninsdeletevalue; Tasks: autostartui
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "ZeroPUPPopupBlocker"; ValueData: """{app}\{#APP_POPUP_EXE}"" --minimized"; Flags: uninsdeletevalue; Tasks: autostartpopup
 
 [Run]
 ; Register LocalSystem service (configures SCM 1s/2s/5s auto-recovery & starts service;
@@ -113,6 +122,43 @@ Filename: "{app}\{#APP_UI_EXE}"; Description: "{cm:LaunchUI}"; Flags: nowait pos
 Filename: "{app}\{#APP_GUARD_EXE}"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated; RunOnceId: "ZeroPUPUninstallSvc"
 
 [Code]
+// Resolve the ACTUAL directory of any currently registered ZeroPUPGuardSvc (even if previously
+// installed from a different folder/build) so maintenance verification always launches the exact
+// paired ZeroPUPUI.exe matching the running service's compile-time SHA-256 baseline.
+function GetActiveServiceInstallDir(const FallbackDir: string): string;
+var
+  ImgPath, ExePath: string;
+  P: Integer;
+begin
+  Result := FallbackDir;
+  if RegQueryStringValue(HKLM, 'SYSTEM\CurrentControlSet\Services\{#APP_SVC_NAME}', 'ImagePath', ImgPath) then
+  begin
+    ImgPath := Trim(ImgPath);
+    if Length(ImgPath) > 0 then
+    begin
+      if ImgPath[1] = '"' then
+      begin
+        Delete(ImgPath, 1, 1);
+        P := Pos('"', ImgPath);
+        if P > 1 then
+          ExePath := Copy(ImgPath, 1, P - 1)
+        else
+          ExePath := ImgPath;
+      end
+      else
+      begin
+        P := Pos(' ', ImgPath);
+        if P > 1 then
+          ExePath := Copy(ImgPath, 1, P - 1)
+        else
+          ExePath := ImgPath;
+      end;
+      if (ExePath <> '') and FileExists(ExePath) then
+        Result := ExtractFileDir(ExePath);
+    end;
+  end;
+end;
+
 function IsExistingSelfDefenseActive(const InstallDir: string): Boolean;
 var
   GuardExe: string;
@@ -191,21 +237,27 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   AuthErr: string;
+  ActiveDir: string;
 begin
   Result := '';
-  if not AuthorizeMaintenanceIfNeeded(ExpandConstant('{app}'), 'upgrade', WizardSilent, AuthErr) then
+  ActiveDir := GetActiveServiceInstallDir(ExpandConstant('{app}'));
+  if not AuthorizeMaintenanceIfNeeded(ActiveDir, 'upgrade', WizardSilent, AuthErr) then
   begin
     Result := AuthErr;
     Exit;
   end;
-  PrepareExistingInstallationForMaintenance(ExpandConstant('{app}'));
+  PrepareExistingInstallationForMaintenance(ActiveDir);
+  if CompareText(ActiveDir, ExpandConstant('{app}')) <> 0 then
+    PrepareExistingInstallationForMaintenance(ExpandConstant('{app}'));
 end;
 
 function InitializeUninstall(): Boolean;
 var
   AuthErr: string;
+  ActiveDir: string;
 begin
-  Result := AuthorizeMaintenanceIfNeeded(ExpandConstant('{app}'), 'uninstall', UninstallSilent, AuthErr);
+  ActiveDir := GetActiveServiceInstallDir(ExpandConstant('{app}'));
+  Result := AuthorizeMaintenanceIfNeeded(ActiveDir, 'uninstall', UninstallSilent, AuthErr);
   if (not Result) and (not UninstallSilent) and (AuthErr <> '') then
   begin
     MsgBox(AuthErr, mbError, MB_OK);

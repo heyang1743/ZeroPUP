@@ -198,7 +198,16 @@ int runStandaloneMaintenanceAuth(const std::wstring &reason)
             minijson::Value res;
             std::string err;
             bool ok = rpc->call("security.requestChallenge", p, res, err, 5000);
-            slint::invoke_from_event_loop([winWeak, st, ok, res, err, keepErr]() {
+            std::string svcDir, svcVer;
+            if (!ok && err.find("Untrusted RPC client") != std::string::npos) {
+                minijson::Value stRes;
+                std::string stErr;
+                if (rpc->call("status.get", minijson::Value::object(), stRes, stErr, 2000)) {
+                    svcDir = stRes.get("service_exe_dir").asString();
+                    svcVer = stRes.get("version").asString();
+                }
+            }
+            slint::invoke_from_event_loop([winWeak, st, ok, res, err, keepErr, svcDir, svcVer]() {
                 if (auto opt = winWeak.lock()) {
                     auto &w = *opt;
                     w->set_auth_busy(false);
@@ -216,11 +225,19 @@ int runStandaloneMaintenanceAuth(const std::wstring &reason)
                         w->set_auth_error(slint::SharedString(keepErr));
                     } else {
                         std::string friendlyErr = err;
+                        const bool zh = w->global<I18n>().get_zh();
                         if (err.find("Unknown RPC method") != std::string::npos) {
-                            const bool zh = w->global<I18n>().get_zh();
                             friendlyErr = zh
                                     ? "当前后台运行的是旧版 ZeroPUPGuardSvc（不支持动态验证码），请先停止旧版服务或重新运行最新版安装包更新服务。"
                                     : "Running ZeroPUPGuardSvc is an older version (pre-v1.1.5) without challenge auth. Please stop the old service or re-run the latest installer.";
+                        } else if (err.find("Untrusted RPC client") != std::string::npos) {
+                            friendlyErr = zh
+                                    ? ("当前运行的后台服务" + (svcVer.empty() ? "" : (" (v" + svcVer + ")"))
+                                       + (svcDir.empty() ? "" : (" 位于 " + svcDir))
+                                       + "，与当前打开的界面路径或版本不匹配。请关闭本窗口并从服务所在目录启动配对的 ZeroPUPUI.exe 完成验证。")
+                                    : ("Running ZeroPUPGuardSvc" + (svcVer.empty() ? "" : (" (v" + svcVer + ")"))
+                                       + (svcDir.empty() ? "" : (" in " + svcDir))
+                                       + " does not match this UI binary path/hash. Launch the matching ZeroPUPUI.exe from the service directory.");
                         }
                         w->set_auth_error(slint::SharedString(friendlyErr));
                     }
@@ -524,7 +541,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int)
                 const bool selfDef = res.get("self_defense_enabled").asBool(true);
                 SelfDefense::setProcessProtected(selfDef);
                 w->set_connected(true);
-                w->set_app_version(slint::SharedString(res.get("version").asString("1.1.7.1")));
+                w->set_app_version(slint::SharedString(res.get("version").asString("1.1.7.3")));
                 const int ring0Count = res.get("ring0_resistance_count").asInt(0);
                 const std::string recSummary = res.get("last_reboot_reconcile_summary").asString();
                 if (!recSummary.empty() && *shownReconcileSummary != recSummary) {
@@ -706,7 +723,16 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int)
             minijson::Value res;
             std::string err;
             const bool ok = rpc->call("security.requestChallenge", p, res, err, 5000);
-            slint::invoke_from_event_loop([uiWeak, authState, ok, res, err, keepErr]() {
+            std::string svcDir, svcVer;
+            if (!ok && err.find("Untrusted RPC client") != std::string::npos) {
+                minijson::Value stRes;
+                std::string stErr;
+                if (rpc->call("status.get", minijson::Value::object(), stRes, stErr, 2000)) {
+                    svcDir = stRes.get("service_exe_dir").asString();
+                    svcVer = stRes.get("version").asString();
+                }
+            }
+            slint::invoke_from_event_loop([uiWeak, authState, ok, res, err, keepErr, svcDir, svcVer]() {
                 if (auto opt = uiWeak.lock()) {
                     auto &w = *opt;
                     w->set_auth_busy(false);
@@ -724,11 +750,19 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int)
                         w->set_auth_error(slint::SharedString(keepErr));
                     } else {
                         std::string friendlyErr = err;
+                        const bool zh = w->global<I18n>().get_zh();
                         if (err.find("Unknown RPC method") != std::string::npos) {
-                            const bool zh = w->global<I18n>().get_zh();
                             friendlyErr = zh
                                     ? "当前后台运行的是旧版 ZeroPUPGuardSvc（不支持动态验证码），请先停止旧版服务或重新运行最新版安装包更新服务。"
                                     : "Running ZeroPUPGuardSvc is an older version (pre-v1.1.5) without challenge auth. Please stop the old service or re-run the latest installer.";
+                        } else if (err.find("Untrusted RPC client") != std::string::npos) {
+                            friendlyErr = zh
+                                    ? ("当前运行的后台服务" + (svcVer.empty() ? "" : (" (v" + svcVer + ")"))
+                                       + (svcDir.empty() ? "" : (" 位于 " + svcDir))
+                                       + "，与当前打开的界面路径或版本不匹配。请关闭本窗口并从服务所在目录启动配对的 ZeroPUPUI.exe 完成验证。")
+                                    : ("Running ZeroPUPGuardSvc" + (svcVer.empty() ? "" : (" (v" + svcVer + ")"))
+                                       + (svcDir.empty() ? "" : (" in " + svcDir))
+                                       + " does not match this UI binary path/hash. Launch the matching ZeroPUPUI.exe from the service directory.");
                         }
                         w->set_auth_error(slint::SharedString(friendlyErr));
                     }
@@ -955,6 +989,16 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int)
     ui->on_open_default_apps([showToast]() {
         ShellExecuteW(nullptr, L"open", L"ms-settings:defaultapps", nullptr, nullptr, SW_SHOWNORMAL);
         showToast("Opening Windows Settings -> Default Apps", "info");
+    });
+    ui->on_open_popup_blocker([showToast]() {
+        const std::wstring exe = (std::filesystem::path(getExecutableDir()) / L"ZeroPUPPopupBlocker.exe").wstring();
+        std::error_code ec;
+        if (!std::filesystem::exists(exe, ec)) {
+            showToast("ZeroPUPPopupBlocker.exe not found in install directory", "warning");
+            return;
+        }
+        ShellExecuteW(nullptr, L"open", exe.c_str(), nullptr, getExecutableDir().c_str(), SW_SHOWNORMAL);
+        showToast("Launched ZeroPUP Popup Blocker", "success");
     });
 
     // Scanner actions

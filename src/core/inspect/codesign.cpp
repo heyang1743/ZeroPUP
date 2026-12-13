@@ -173,24 +173,57 @@ LONG verifyEmbeddedOffline(const std::wstring &filePath)
     return status;
 }
 
+using CryptCATAdminAcquireContext2Fn = BOOL(WINAPI *)(
+        HCATADMIN *, const GUID *, PCWSTR, PCCERT_STRONG_SIGN_PARA, DWORD);
+using CryptCATAdminCalcHashFromFileHandle2Fn = BOOL(WINAPI *)(
+        HCATADMIN, HANDLE, DWORD *, BYTE *, DWORD);
+
 bool verifyCatalogWithAlg(const std::wstring &filePath, HANDLE hFile, const wchar_t *alg,
-        SignatureInfo &info)
+        bool allowLegacyFallback, SignatureInfo &info)
 {
     GUID driverAction = DRIVER_ACTION_VERIFY;
     HCATADMIN hCatAdmin = nullptr;
-    if (!CryptCATAdminAcquireContext2(&hCatAdmin, &driverAction, alg, nullptr, 0)) {
-        return false;
+
+    HMODULE hWintrust = GetModuleHandleW(L"wintrust.dll");
+    auto fnAcquire2 = hWintrust
+            ? reinterpret_cast<CryptCATAdminAcquireContext2Fn>(
+                      GetProcAddress(hWintrust, "CryptCATAdminAcquireContext2"))
+            : nullptr;
+    auto fnCalcHash2 = hWintrust
+            ? reinterpret_cast<CryptCATAdminCalcHashFromFileHandle2Fn>(
+                      GetProcAddress(hWintrust, "CryptCATAdminCalcHashFromFileHandle2"))
+            : nullptr;
+
+    const bool useV2 = (fnAcquire2 != nullptr && fnCalcHash2 != nullptr && alg != nullptr);
+    if (useV2) {
+        if (!fnAcquire2(&hCatAdmin, &driverAction, alg, nullptr, 0)) {
+            return false;
+        }
+    } else {
+        if (!allowLegacyFallback) {
+            return false;
+        }
+        if (!CryptCATAdminAcquireContext(&hCatAdmin, &driverAction, 0)) {
+            return false;
+        }
     }
 
     DWORD hashSize = 0;
-    CryptCATAdminCalcHashFromFileHandle2(hCatAdmin, hFile, &hashSize, nullptr, 0);
+    if (useV2) {
+        fnCalcHash2(hCatAdmin, hFile, &hashSize, nullptr, 0);
+    } else {
+        CryptCATAdminCalcHashFromFileHandle(hFile, &hashSize, nullptr, 0);
+    }
     if (hashSize == 0) {
         CryptCATAdminReleaseContext(hCatAdmin, 0);
         return false;
     }
 
     std::vector<BYTE> hash(hashSize);
-    if (!CryptCATAdminCalcHashFromFileHandle2(hCatAdmin, hFile, &hashSize, hash.data(), 0)) {
+    const BOOL calcOk = useV2
+            ? fnCalcHash2(hCatAdmin, hFile, &hashSize, hash.data(), 0)
+            : CryptCATAdminCalcHashFromFileHandle(hFile, &hashSize, hash.data(), 0);
+    if (!calcOk) {
         CryptCATAdminReleaseContext(hCatAdmin, 0);
         return false;
     }
@@ -276,9 +309,9 @@ bool verifyCatalogOffline(const std::wstring &filePath, SignatureInfo &info)
         return false;
     }
 
-    bool valid = verifyCatalogWithAlg(filePath, hFile, BCRYPT_SHA256_ALGORITHM, info);
+    bool valid = verifyCatalogWithAlg(filePath, hFile, BCRYPT_SHA256_ALGORITHM, true, info);
     if (!valid) {
-        valid = verifyCatalogWithAlg(filePath, hFile, BCRYPT_SHA1_ALGORITHM, info);
+        valid = verifyCatalogWithAlg(filePath, hFile, BCRYPT_SHA1_ALGORITHM, false, info);
     }
     CloseHandle(hFile);
     return valid;

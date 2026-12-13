@@ -20,6 +20,7 @@ export component GuardPage inherits Rectangle {
     callback add-watched-dir(string);
     callback remove-watched-dir(int);
     callback refresh-events();
+    callback open-popup-blocker();
 
     VerticalLayout {
         padding-left: Theme.page-pad-x;
@@ -140,10 +141,19 @@ export component GuardPage inherits Rectangle {
                         font-weight: 700;
                         vertical-alignment: center;
                     }
-                    SoftButton {
-                        compact: true;
-                        text: I18n.btn-refresh;
-                        clicked => { root.refresh-events(); }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        SoftButton {
+                            compact: true;
+                            primary: true;
+                            text: I18n.zh ? "打开独立弹窗拦截器" : "Open Popup Blocker";
+                            clicked => { root.open-popup-blocker(); }
+                        }
+                        SoftButton {
+                            compact: true;
+                            text: I18n.btn-refresh;
+                            clicked => { root.refresh-events(); }
+                        }
                     }
                 }
 

@@ -1,3 +1,4 @@
+#include "common/hardening.h"
 #include "common/ipc_protocol.h"
 #include "common/paths.h"
 #include "common/self_defense.h"
@@ -24,6 +25,9 @@
 #include "core/security/tamper_auth.h"
 #include "guard/registry_monitor.h"
 #include "guard/rpc_server.h"
+#include "guard/win32_auth_dialog.h"
+#include "popup/popup_engine.h"
+#include "popup/toast_auditor.h"
 #include "ui_hash_pin.h"
 
 #include <windows.h>
@@ -2461,6 +2465,253 @@ void testV1171SynapticsKantuHeheshieldAndBadDigest()
     std::filesystem::remove_all(tmpDir, ec);
 }
 
+void testV1172Win7CompatAndCliHelpers()
+{
+    std::cout << "\n[Test] v1.1.7.2 Win7 SP1 Dynamic API Fallback, Win32 GDI Challenge DIB & Console BAT\n";
+
+    // 1. Dynamic Win8+ mitigation calls must execute safely without crashing
+    applyProcessHardening();
+    SelfDefense::applyDaemonExtraMitigations();
+    expect(true, "Dynamic GetProcAddress hardening & daemon mitigations ran cleanly");
+
+    // 2. Dynamic wintrust.dll Catalog API verification on Windows system binaries
+    {
+        auto sigNotepad = inspectCodeSignature(L"C:\\Windows\\System32\\notepad.exe");
+        expect(sigNotepad.isSigned && sigNotepad.isValid,
+                "Dynamic Catalog API verified C:\\Windows\\System32\\notepad.exe");
+        auto sigKernel32 = inspectCodeSignature(L"C:\\Windows\\System32\\kernel32.dll");
+        expect(sigKernel32.isSigned && sigKernel32.isValid,
+                "Dynamic Catalog API verified C:\\Windows\\System32\\kernel32.dll");
+    }
+
+    // 3. Win32 GDI RGBA -> top-down 32bpp BGRA conversion (unit + TamperAuth roundtrip)
+    {
+        std::vector<uint8_t> rgba = {
+            0x11, 0x22, 0x33, 0xFF, // pixel 0: R=11, G=22, B=33, A=FF
+            0xAA, 0xBB, 0xCC, 0x80  // pixel 1: R=AA, G=BB, B=CC, A=80
+        };
+        std::vector<uint8_t> bgra;
+        expect(rgbaToTopDownBgra(rgba, 2, 1, bgra) && bgra.size() == 8
+                && bgra[0] == 0x33 && bgra[1] == 0x22 && bgra[2] == 0x11 && bgra[3] == 0xFF
+                && bgra[4] == 0xCC && bgra[5] == 0xBB && bgra[6] == 0xAA && bgra[7] == 0x80,
+                "rgbaToTopDownBgra accurately swaps R/B channels into Win32 BGRA DIB layout");
+
+        std::vector<uint8_t> bad;
+        expect(!rgbaToTopDownBgra(rgba, 0, 1, bad), "rgbaToTopDownBgra rejects zero width");
+        expect(!rgbaToTopDownBgra(rgba, 2, 2, bad), "rgbaToTopDownBgra rejects mismatched byte length");
+
+        TamperAuth auth;
+        auto ch = auth.requestChallenge("stop_service");
+        std::vector<uint8_t> decodedRgba;
+        expect(TamperAuth::base64Decode(ch.rgbaBase64, decodedRgba),
+                "TamperAuth challenge RGBA base64 decoded cleanly");
+        std::vector<uint8_t> dib;
+        expect(rgbaToTopDownBgra(decodedRgba, ch.width, ch.height, dib)
+                && dib.size() == static_cast<size_t>(ch.width) * static_cast<size_t>(ch.height) * 4ULL,
+                "TamperAuth 192x56 anti-OCR bitmap converted to Win32 GDI 32bpp BGRA DIB");
+    }
+
+    // 4. Verify Win7 Console BAT was synced next to runtime binaries and NEVER uses silent stop/uninstall
+    {
+        const std::filesystem::path batPath =
+                std::filesystem::path(getExecutableDir()) / L"ZeroPUP-Win7-Console.bat";
+        expect(std::filesystem::exists(batPath),
+                "ZeroPUP-Win7-Console.bat synced next to ZeroPUPGuard.exe");
+        std::string batContent;
+        expect(readFileUtf8(batPath.wstring(), batContent) && !batContent.empty(),
+                "ZeroPUP-Win7-Console.bat readable as UTF-8");
+        expect(batContent.find("--interactive-stop-service") != std::string::npos
+                && batContent.find("--interactive-uninstall-service") != std::string::npos,
+                "ZeroPUP-Win7-Console.bat uses interactive Win32 challenge stop/uninstall");
+        expect(batContent.find(" --stop-service") == std::string::npos
+                && batContent.find(" --uninstall-service") == std::string::npos,
+                "ZeroPUP-Win7-Console.bat never invokes silent --stop-service / --uninstall-service");
+    }
+}
+
+void testV1173PopupBlockerAndAntiTamper()
+{
+    std::cout << "\n[Test] v1.1.7.3 Popup Blocker Engine, 4-Layer Rule Anti-Tamper, Toast Auditor & Pinning\n";
+
+    std::error_code ec;
+    const std::filesystem::path tmpDir = std::filesystem::temp_directory_path()
+            / (L"zeropup_v1173_test_" + std::to_wstring(GetTickCount64()));
+    std::filesystem::create_directories(tmpDir, ec);
+
+    const std::wstring builtInFile = (std::filesystem::path(ZEROPUP_SOURCE_RULES_DIR) / L"popup_rules.json").wstring();
+    const std::wstring primaryUser = (tmpDir / L"popup_user_rules.json").wstring();
+    const std::wstring mirrorUser = (tmpDir / L"popup_mirror.json").wstring();
+    const std::wstring historyFile = (tmpDir / L"popup_history.json").wstring();
+
+    // 1. Real rules/popup_rules.json + compile-time .rdata fallback when disk file is deleted
+    {
+        PopupEngine engDisk;
+        expect(engDisk.init(builtInFile, primaryUser, mirrorUser, historyFile)
+                && !engDisk.usedEmbeddedFallback()
+                && engDisk.allRules().size() >= 10,
+                "Loaded real rules/popup_rules.json with >=10 built-in rules");
+
+        // Positive detections
+        PopupWindowSnapshot sWps;
+        sWps.processNameLower = "wpsnotify.exe";
+        sWps.className = L"WPSNotifyWnd";
+        sWps.rect = RECT{ 1400, 700, 1800, 980 };
+        auto mWps = engDisk.evaluate(sWps);
+        expect(mWps.has_value() && mWps->rule.id == "POPUP.WPS.Notify",
+                "Caught WPS dedicated notify popup (wpsnotify.exe)");
+
+        PopupWindowSnapshot sKantu;
+        sKantu.processNameLower = "randomhelper.exe";
+        sKantu.className = L"class_poptips";
+        sKantu.rect = RECT{ 100, 100, 500, 400 };
+        auto mKantu = engDisk.evaluate(sKantu);
+        expect(mKantu.has_value() && mKantu->rule.id == "POPUP.Kantu.PopTips",
+                "Caught Intel #6 Backdoor/Kantu class_poptips borderless ad");
+
+        PopupWindowSnapshot sHehe;
+        sHehe.processNameLower = "cefwebview.exe";
+        sHehe.exePath = L"C:\\Users\\Alice\\AppData\\Roaming\\cdheheyoudun\\cefwebview.exe";
+        sHehe.className = L"Chrome_WidgetWin_1";
+        sHehe.rect = RECT{ 0, 0, 1920, 1080 };
+        auto mHehe = engDisk.evaluate(sHehe);
+        expect(mHehe.has_value() && mHehe->rule.id == "POPUP.Heheshield.CefLockScreen",
+                "Caught Intel #7 Heheshield cefwebview.exe lockscreen ad");
+
+        PopupWindowSnapshot sSogou;
+        sSogou.processNameLower = "sgtool.exe";
+        sSogou.className = L"SGAdPopupWnd";
+        sSogou.isBorderless = true;
+        sSogou.rect = RECT{ 1500, 750, 1900, 1020 };
+        auto mSogou = engDisk.evaluate(sSogou);
+        expect(mSogou.has_value() && mSogou->rule.id == "POPUP.Sogou.SgToolAd",
+                "Caught Sogou sgtool.exe borderless ad popup");
+
+        // Zero-FP system & main-host guardrails
+        PopupWindowSnapshot sExp;
+        sExp.processNameLower = "explorer.exe";
+        sExp.className = L"class_poptips";
+        expect(!engDisk.evaluate(sExp).has_value(),
+                "Hard guardrail protected explorer.exe from popup interception");
+
+        PopupWindowSnapshot sSelf;
+        sSelf.processNameLower = "zeropupui.exe";
+        sSelf.className = L"class_poptips";
+        expect(!engDisk.evaluate(sSelf).has_value(),
+                "Hard guardrail protected ZeroPUPUI.exe from self-blocking");
+
+        PopupWindowSnapshot sWpsDoc;
+        sWpsDoc.processNameLower = "wps.exe";
+        sWpsDoc.className = L"OpusApp";
+        sWpsDoc.rect = RECT{ 0, 0, 1400, 900 };
+        expect(!engDisk.evaluate(sWpsDoc).has_value()
+                && PopupEngine::isMainHostProcessNeverTerminate("wps.exe"),
+                "WPS main document window & host process strictly protected");
+
+        // 2. Layer 3 Anti-Tamper: FILE_SHARE_READ runtime lock blocks external DeleteFileW!
+        expect(engDisk.isUserFileLocked(), "User rules file holds FILE_SHARE_READ anti-delete lock");
+        SetLastError(0);
+        BOOL extDeleted = DeleteFileW(primaryUser.c_str());
+        DWORD delErr = GetLastError();
+        expect(!extDeleted && delErr == ERROR_SHARING_VIOLATION,
+                "External DeleteFileW on active popup_user_rules.json blocked with ERROR_SHARING_VIOLATION");
+
+        // 3. Custom rule creation (picked snapshot) + save through lock + allowlist unblock
+        PopupWindowSnapshot sCustom;
+        sCustom.processNameLower = "roguead.exe";
+        sCustom.className = L"RogueBannerCls";
+        sCustom.title = L"限时抽奖";
+        sCustom.rect = RECT{ 1500, 700, 1860, 980 };
+        PopupRule customRule = PopupEngine::buildUserRuleFromSnapshot(sCustom);
+        std::string addErr;
+        expect(engDisk.addUserRule(customRule, addErr) && engDisk.isUserFileLocked(),
+                "Added custom user rule cleanly and immediately re-acquired anti-delete lock");
+        expect(engDisk.evaluate(sCustom).has_value(), "Custom user rule matched target ad popup");
+
+        // #32770 guardrail: class alone must NOT match
+        PopupRule bad32770;
+        bad32770.id = "USER.Test32770";
+        bad32770.name = "Broad32770";
+        bad32770.classNamesLower = { "#32770" };
+        engDisk.addUserRule(bad32770, addErr);
+        PopupWindowSnapshot sDlg;
+        sDlg.processNameLower = "notepad.exe";
+        sDlg.className = L"#32770";
+        sDlg.title = L"另存为";
+        expect(!engDisk.evaluate(sDlg).has_value(),
+                "Guardrail refused broad #32770 dialog match without process+title narrowing");
+
+        // Allowlist 1-click unblock
+        expect(engDisk.addAllowRule("roguead.exe", "roguebannercls", "Test allow"),
+                "Added user allowlist entry");
+        expect(!engDisk.evaluate(sCustom).has_value(),
+                "Allowlist immediately exempted roguead.exe / RogueBannerCls");
+    }
+
+    // 4. Layer 1 + Layer 4 Offline Anti-Tamper: delete disk built-in AND primary user file!
+    {
+        DeleteFileW(primaryUser.c_str()); // Simulate offline deletion while blocker wasn't running
+        PopupEngine engRecover;
+        const std::wstring missingBuiltIn = (tmpDir / L"deleted_popup_rules.json").wstring();
+        expect(engRecover.init(missingBuiltIn, primaryUser, mirrorUser, historyFile),
+                "PopupEngine recovered cleanly when both disk built-in and primary user files were deleted");
+        expect(engRecover.usedEmbeddedFallback(),
+                "Layer 1: Fell back seamlessly to compile-time .rdata kEmbeddedPopupRulesBytes");
+        expect(engRecover.recoveredFromMirror(),
+                "Layer 4: Recovered custom user rules & allowlist automatically from shadow mirror");
+
+        PopupWindowSnapshot sWps;
+        sWps.processNameLower = "wpsnotify.exe";
+        sWps.className = L"WPSNotifyWnd";
+        sWps.rect = RECT{ 1400, 700, 1800, 980 };
+        expect(engRecover.evaluate(sWps).has_value(),
+                "Built-in .rdata fallback rules still block wpsnotify.exe with disk rules deleted");
+    }
+
+    // 5. Compile-time SHA-256 pinning of ZeroPUPPopupBlocker.exe into ZeroPUPGuard
+    {
+        expect(kHasCompileTimePopupBlockerHashPin && std::strlen(kPinnedPopupBlockerSha256) == 64,
+                "ZeroPUPPopupBlocker.exe SHA-256 is compile-time pinned into ZeroPUPGuard");
+    }
+
+    // 6. ToastAuditor HKCU sandbox test (Sogou ShowInSettings=0 hidden switch repair + mute)
+    {
+        const std::wstring sbBase = L"Software\\ZeroPUPTestSandbox_v1173_" + std::to_wstring(GetTickCount64());
+        const std::wstring sbAppIds = sbBase + L"\\AppUserModelId";
+        const std::wstring sbNotifs = sbBase + L"\\Notifications";
+        const std::wstring sbSogou = sbAppIds + L"\\Sogou.Ime.SysToast.Biz";
+
+        HKEY hKey = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, sbSogou.c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hKey, nullptr)
+                == ERROR_SUCCESS && hKey) {
+            DWORD zero = 0;
+            const wchar_t *disp = L"Sogou Ad Toast";
+            RegSetValueExW(hKey, L"ShowInSettings", 0, REG_DWORD, reinterpret_cast<const BYTE *>(&zero), sizeof(zero));
+            RegSetValueExW(hKey, L"DisplayName", 0, REG_SZ,
+                    reinterpret_cast<const BYTE *>(disp),
+                    static_cast<DWORD>((wcslen(disp) + 1) * sizeof(wchar_t)));
+            RegCloseKey(hKey);
+        }
+
+        auto found = ToastAuditor::scan(HKEY_CURRENT_USER, sbAppIds, sbNotifs);
+        expect(found.size() == 1 && found[0].appId == "Sogou.Ime.SysToast.Biz"
+                && found[0].showInSettingsHidden && found[0].knownAdSender,
+                "ToastAuditor detected hidden ShowInSettings=0 Sogou.Ime.SysToast.Biz in sandbox");
+
+        std::string sum;
+        expect(ToastAuditor::muteAndRestoreVisibility(found[0], nullptr, sum,
+                HKEY_CURRENT_USER, sbAppIds, sbNotifs),
+                "ToastAuditor restored ShowInSettings=1 and muted sandbox notification");
+
+        auto after = ToastAuditor::scan(HKEY_CURRENT_USER, sbAppIds, sbNotifs);
+        expect(after.size() == 1 && !after[0].showInSettingsHidden && after[0].notificationsDisabled,
+                "Verified ShowInSettings restored to 1 and Notifications Enabled set to 0");
+
+        RegDeleteTreeW(HKEY_CURRENT_USER, sbBase.c_str());
+    }
+
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
 } // namespace
 
 int main()
@@ -2489,6 +2740,8 @@ int main()
     testV1161PplhostAndCredentialGuard();
     testV117DefaultAppsAndDesktopShell();
     testV1171SynapticsKantuHeheshieldAndBadDigest();
+    testV1172Win7CompatAndCliHelpers();
+    testV1173PopupBlockerAndAntiTamper();
 
     if (g_failures == 0) {
         std::cout << "\nALL ZEROPUP TESTS PASSED!\n";

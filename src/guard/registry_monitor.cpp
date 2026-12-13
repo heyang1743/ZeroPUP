@@ -10,7 +10,24 @@ namespace zeropup {
 
 namespace {
 
-constexpr DWORD kNotifyFilter = REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_THREAD_AGNOSTIC;
+constexpr DWORD kNotifyBaseFilter = REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET;
+
+// Windows 7 returns ERROR_INVALID_PARAMETER for REG_NOTIFY_THREAD_AGNOSTIC (introduced in Windows 8).
+// Attempt thread-agnostic first on Win8+, then automatically fall back and cache Win7 mode.
+LONG armRegNotify(HKEY hKey, bool watchSubtree, HANDLE hEvent)
+{
+    static std::atomic<bool> s_useThreadAgnostic{ true };
+    const BOOL sub = watchSubtree ? TRUE : FALSE;
+    if (s_useThreadAgnostic.load(std::memory_order_relaxed)) {
+        LONG rc = RegNotifyChangeKeyValue(
+                hKey, sub, kNotifyBaseFilter | REG_NOTIFY_THREAD_AGNOSTIC, hEvent, TRUE);
+        if (rc != ERROR_INVALID_PARAMETER) {
+            return rc;
+        }
+        s_useThreadAgnostic.store(false, std::memory_order_relaxed);
+    }
+    return RegNotifyChangeKeyValue(hKey, sub, kNotifyBaseFilter, hEvent, TRUE);
+}
 
 bool queryStringVal(HKEY hKey, const wchar_t *name, std::wstring &out)
 {
@@ -198,8 +215,7 @@ void RegistryMonitor::stop()
 bool RegistryMonitor::waitDebounced(HKEY hKey, HANDLE hChangeEvent, bool watchSubtree)
 {
     // Re-arm BEFORE debouncing/diffing so no burst modifications are missed during the diff window!
-    if (RegNotifyChangeKeyValue(hKey, watchSubtree ? TRUE : FALSE, kNotifyFilter, hChangeEvent, TRUE)
-            != ERROR_SUCCESS) {
+    if (armRegNotify(hKey, watchSubtree, hChangeEvent) != ERROR_SUCCESS) {
         return false;
     }
 
@@ -213,8 +229,7 @@ bool RegistryMonitor::waitDebounced(HKEY hKey, HANDLE hChangeEvent, bool watchSu
     const ULONGLONG maxDeadline = GetTickCount64() + 1500ULL;
     while (m_running.load()) {
         ResetEvent(hChangeEvent);
-        if (RegNotifyChangeKeyValue(hKey, watchSubtree ? TRUE : FALSE, kNotifyFilter, hChangeEvent, TRUE)
-                != ERROR_SUCCESS) {
+        if (armRegNotify(hKey, watchSubtree, hChangeEvent) != ERROR_SUCCESS) {
             break;
         }
         ULONGLONG now = GetTickCount64();
@@ -856,14 +871,14 @@ void RegistryMonitor::watchDesktopShellUserThread(
         DWORD deskIdx = 99, polIdx = 99;
         if (hDesk && hEvtDesk) {
             ResetEvent(hEvtDesk);
-            if (RegNotifyChangeKeyValue(hDesk, FALSE, kNotifyFilter, hEvtDesk, TRUE) == ERROR_SUCCESS) {
+            if (armRegNotify(hDesk, false, hEvtDesk) == ERROR_SUCCESS) {
                 deskIdx = count;
                 waits[count++] = hEvtDesk;
             }
         }
         if (hPol && hEvtPol) {
             ResetEvent(hEvtPol);
-            if (RegNotifyChangeKeyValue(hPol, FALSE, kNotifyFilter, hEvtPol, TRUE) == ERROR_SUCCESS) {
+            if (armRegNotify(hPol, false, hEvtPol) == ERROR_SUCCESS) {
                 polIdx = count;
                 waits[count++] = hEvtPol;
             }

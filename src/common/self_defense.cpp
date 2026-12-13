@@ -164,13 +164,24 @@ bool SelfDefense::setCurrentThreadProtected(bool enable)
 
 bool SelfDefense::applyDaemonExtraMitigations()
 {
+    HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+    if (!hKernel32) {
+        return true;
+    }
+    using SetProcessMitigationPolicyFn = BOOL(WINAPI *)(PROCESS_MITIGATION_POLICY, PVOID, SIZE_T);
+    auto fnMit = reinterpret_cast<SetProcessMitigationPolicyFn>(
+            GetProcAddress(hKernel32, "SetProcessMitigationPolicy"));
+    if (!fnMit) {
+        return true; // Gracefully skipped on Windows 7 SP1
+    }
+
     PROCESS_MITIGATION_EXTENSION_POINT_DISABLE_POLICY extPolicy {};
     extPolicy.DisableExtensionPoints = 1;
-    SetProcessMitigationPolicy(ProcessExtensionPointDisablePolicy, &extPolicy, sizeof(extPolicy));
+    fnMit(ProcessExtensionPointDisablePolicy, &extPolicy, sizeof(extPolicy));
 
     PROCESS_MITIGATION_DYNAMIC_CODE_POLICY dynPolicy {};
     dynPolicy.ProhibitDynamicCode = 1;
-    SetProcessMitigationPolicy(ProcessDynamicCodePolicy, &dynPolicy, sizeof(dynPolicy));
+    fnMit(ProcessDynamicCodePolicy, &dynPolicy, sizeof(dynPolicy));
 
     return true;
 }
