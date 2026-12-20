@@ -58,7 +58,7 @@ export component AppWindow inherits Window {
     in-out property <bool> is-maximized: false;
     in-out property <int> active-page: 0;
     in-out property <bool> sidebar-collapsed: false;
-    in property <string> app-version: "1.1.7.3";
+    in property <string> app-version: "1.1.8";
     in property <bool> connected: false;
     in property <bool> service-installed: false;
     in property <bool> service-running: false;
@@ -87,6 +87,12 @@ export component AppWindow inherits Window {
     in property <bool> credential-guard-enabled: false;
     in property <bool> lsa-run-as-ppl-enabled: false;
     in property <bool> pin-configured: false;
+    in property <bool> rescue-armed: false;
+    in property <int> rescue-pending-count: 0;
+    in property <bool> rescue-bitlocker-on: false;
+    in-out property <bool> rescue-bitlocker-ack: false;
+    in property <string> rescue-bitlocker-detail: "";
+    in property <string> rescue-last-summary: "";
     in property <int> paused-minutes-left: 0;
     in property <int> pup-rules-count: 0;
     in property <int> trusted-signers-count: 0;
@@ -200,6 +206,9 @@ export component AppWindow inherits Window {
     callback reload-rules();
     callback open-rules-folder();
     callback open-data-folder();
+    callback run-rescue-preflight();
+    callback arm-safe-mode-rescue(bool);
+    callback cancel-safe-mode-rescue();
     callback toggle-engine(string, bool);
     callback toggle-self-defense(bool);
     callback refresh-tamper-events();
@@ -721,6 +730,12 @@ export component AppWindow inherits Window {
                         credential-guard-enabled: root.credential-guard-enabled;
                         lsa-run-as-ppl-enabled: root.lsa-run-as-ppl-enabled;
                         pin-configured: root.pin-configured;
+                        rescue-armed: root.rescue-armed;
+                        rescue-pending-count: root.rescue-pending-count;
+                        rescue-bitlocker-on: root.rescue-bitlocker-on;
+                        rescue-bitlocker-ack <=> root.rescue-bitlocker-ack;
+                        rescue-bitlocker-detail: root.rescue-bitlocker-detail;
+                        rescue-last-summary: root.rescue-last-summary;
 
                         reload-rules => { root.reload-rules(); }
                         open-rules-folder => { root.open-rules-folder(); }
@@ -728,6 +743,9 @@ export component AppWindow inherits Window {
                         open-core-isolation => { root.open-core-isolation(); }
                         open-default-apps => { root.open-default-apps(); }
                         open-pin-manager => { root.open-pin-manager(); }
+                        run-rescue-preflight => { root.run-rescue-preflight(); }
+                        arm-safe-mode-rescue(ack) => { root.arm-safe-mode-rescue(ack); }
+                        cancel-safe-mode-rescue => { root.cancel-safe-mode-rescue(); }
                         toggle-engine(id, en) => { root.toggle-engine(id, en); }
                         toggle-self-defense(en) => { root.toggle-self-defense(en); }
                         refresh-tamper-events => { root.refresh-tamper-events(); }

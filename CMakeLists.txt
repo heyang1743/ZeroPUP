@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(ZeroPUP VERSION 1.1.7.3 LANGUAGES CXX)
+project(ZeroPUP VERSION 1.1.8 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -73,6 +73,8 @@ add_library(zeropup_core STATIC
     src/core/remediation/cleaner.cpp
     src/core/remediation/pending_reboot_tracker.h
     src/core/remediation/pending_reboot_tracker.cpp
+    src/core/remediation/safe_mode_rescue.h
+    src/core/remediation/safe_mode_rescue.cpp
     src/core/security/integrity_guard.h
     src/core/security/integrity_guard.cpp
     src/core/security/system_hardening.h

@@ -1,7 +1,7 @@
 @echo off
 setlocal EnableExtensions EnableDelayedExpansion
 chcp 65001 >nul 2>&1
-title ZeroPUP v1.1.7.3 - Windows 7 / WinPE 控制台 (Guard CLI)
+title ZeroPUP v1.1.8 - Windows 7 / WinPE 控制台 (Guard CLI)
 color 0B
 
 set "GUARD_DIR=%~dp0"
@@ -24,11 +24,11 @@ if "%errorlevel%"=="0" set "IS_ADMIN=1"
 :MENU
 cls
 echo ========================================================================
-echo    ZeroPUP v1.1.7.3  ^|  Windows 7 SP1 x64 / WinPE 控制台工具
+echo    ZeroPUP v1.1.8  ^|  Windows 7 SP1 x64 / WinPE 控制台工具
 echo    纯用户态轻量流氓软件查杀与守护  (零内核驱动 / 零强行弹窗)
 echo ========================================================================
 if "%IS_ADMIN%"=="1" (
-    echo  当前权限: [管理员权限 - 完整支持服务安装、清理与自保护]
+    echo  当前权限: [管理员权限 - 完整支持服务安装、清理与安全模式强清]
 ) else (
     echo  当前权限: [标准用户 - 建议右键“以管理员身份运行”以执行服务/系统清理]
 )
@@ -45,12 +45,13 @@ echo   [6] 停止或卸载后台守护服务       (触发原生 6 位防 OCR �
 echo   --------------------------------------------------------------------
 echo   [7] 隔离区管理                   (查看隔离清单 / 按 ID 无损恢复)
 echo   [8] 启动独立垃圾广告弹窗拦截器   (纯 Win32 图形窗口 / 抓窗 / 防删规则)
-echo   [9] 打开规则目录 / 查看日志 / Win7 兼容与安全模式急救说明
+echo   [9] Tier 3 安全模式防锁死强清    (BitLocker 预检 + 顽固内核驱动清除)
+echo   [H] 打开规则目录 / 查看日志 / Win7 兼容与安全模式急救说明
 echo   [0] 退出控制台
 echo.
 echo ========================================================================
 set "CHOICE="
-set /p "CHOICE=请输入功能编号 (0-9) 后按回车: "
+set /p "CHOICE=请输入功能编号 (0-9 或 H) 后按回车: "
 
 if "%CHOICE%"=="1" goto OPT_SCAN
 if "%CHOICE%"=="2" goto OPT_CLEAN
@@ -60,11 +61,12 @@ if "%CHOICE%"=="5" goto OPT_START_SVC
 if "%CHOICE%"=="6" goto OPT_STOP_SVC
 if "%CHOICE%"=="7" goto OPT_QUARANTINE
 if "%CHOICE%"=="8" goto OPT_POPUP
-if "%CHOICE%"=="9" goto OPT_HELP
+if "%CHOICE%"=="9" goto OPT_RESCUE
+if /i "%CHOICE%"=="H" goto OPT_HELP
 if "%CHOICE%"=="0" goto OPT_EXIT
 
 echo.
-echo [提示] 无效输入，请键入 0 到 9 之间的数字。
+echo [提示] 无效输入，请键入 0 到 9 或 H。
 timeout /t 2 /nobreak >nul 2>&1
 goto MENU
 
@@ -214,9 +216,38 @@ echo ------------------------------------------------------------------------
 pause
 goto MENU
 
+:OPT_RESCUE
+cls
+echo [9] Tier 3 安全模式全自动防锁死强力清除
+echo ------------------------------------------------------------------------
+"%GUARD_EXE%" --rescue-preflight
+echo.
+echo   [A] 武装一次性安全模式清除并重启 (弹出 6 位验证码; 进入安全模式第一步自动删 safeboot)
+echo   [C] 取消尚未重启的安全模式引导武装
+echo   [0] 返回主菜单
+echo ------------------------------------------------------------------------
+set "R_CHOICE="
+set /p "R_CHOICE=请选择 (A / C / 0): "
+if /i "%R_CHOICE%"=="A" (
+    if "%IS_ADMIN%"=="0" (
+        echo [错误] 需要管理员权限。
+        pause
+        goto MENU
+    )
+    "%GUARD_EXE%" --interactive-arm-rescue
+    pause
+    goto MENU
+)
+if /i "%R_CHOICE%"=="C" (
+    "%GUARD_EXE%" --rescue-cancel
+    pause
+    goto MENU
+)
+goto MENU
+
 :OPT_HELP
 cls
-echo [9] 目录快捷方式与 Windows 7 SP1 兼容说明
+echo [H] 目录快捷方式与 Windows 7 SP1 兼容说明
 echo ------------------------------------------------------------------------
 echo  * 规则目录 : %GUARD_DIR%rules
 echo  * 数据目录 : %ProgramData%\ZeroPUP
@@ -227,7 +258,7 @@ echo    1. 需已安装 Windows 7 SP1 及微软通用 C 运行时补丁 KB299922
 echo       (2016 年后更新过系统的 Win7 均已自带；若缺失 ucrtbase.dll 请安装 KB2999226)。
 echo    2. 图形主界面 ZeroPUPUI.exe 基于现代 Direct3D 12 / WinRT 渲染，仅支持 Win10 1809+ / Win11；
 echo       Windows 7 SP1 用户使用本控制台 + ZeroPUPGuard.exe + ZeroPUPPopupBlocker.exe
-echo       即可享受完整的查杀、实时监控、图形弹窗拦截与防篡改自保护能力。
+echo       即可享受完整的查杀、实时监控、图形弹窗拦截、Tier 3 安全模式强清与防篡改自保护能力。
 echo.
 echo  [紧急逃生提示]
 echo    若忘记自保护 PIN 码或异常锁定，可重启进入 Windows 安全模式 (Safe Mode)，

@@ -1375,7 +1375,7 @@ int runPopupBlockerApp(HINSTANCE hInstance, bool startMinimized)
     HWND hWnd = CreateWindowExW(
             0,
             kPopupBlockerWndClass,
-            L"ZeroPUP 弹窗拦截器 v1.1.7.3 (Win7~Win11 通用)",
+            L"ZeroPUP 弹窗拦截器 v1.1.8 (Win7~Win11 通用)",
             WS_OVERLAPPEDWINDOW,
             (sw - w) / 2,
             (sh - h) / 2,

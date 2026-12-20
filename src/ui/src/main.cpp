@@ -541,7 +541,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int)
                 const bool selfDef = res.get("self_defense_enabled").asBool(true);
                 SelfDefense::setProcessProtected(selfDef);
                 w->set_connected(true);
-                w->set_app_version(slint::SharedString(res.get("version").asString("1.1.7.3")));
+                w->set_app_version(slint::SharedString(res.get("version").asString("1.1.8")));
                 const int ring0Count = res.get("ring0_resistance_count").asInt(0);
                 const std::string recSummary = res.get("last_reboot_reconcile_summary").asString();
                 if (!recSummary.empty() && *shownReconcileSummary != recSummary) {
@@ -571,6 +571,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int)
                 w->set_credential_guard_enabled(res.get("credential_guard_enabled").asBool(false));
                 w->set_lsa_run_as_ppl_enabled(res.get("lsa_run_as_ppl_enabled").asBool(false));
                 w->set_pin_configured(res.get("pin_configured").asBool(false));
+                w->set_rescue_armed(res.get("rescue_armed").asBool(false));
+                w->set_rescue_pending_count(res.get("pending_reboot_ledger_count").asInt(0));
+                w->set_rescue_last_summary(slint::SharedString(res.get("last_rescue_summary").asString()));
                 w->set_paused_minutes_left(res.get("paused_minutes_left").asInt(0));
                 w->set_pup_rules_count(res.get("pup_rules_count").asInt(0));
                 w->set_trusted_signers_count(res.get("trusted_signers_count").asInt(0));
@@ -999,6 +1002,77 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int)
         }
         ShellExecuteW(nullptr, L"open", exe.c_str(), nullptr, getExecutableDir().c_str(), SW_SHOWNORMAL);
         showToast("Launched ZeroPUP Popup Blocker", "success");
+    });
+
+    auto refreshRescuePreflight = [uiWeak = slint::ComponentWeakHandle<AppWindow>(ui), rpc, showToast](bool notifyUser) {
+        std::thread([uiWeak, rpc, showToast, notifyUser]() {
+            minijson::Value res;
+            std::string err;
+            if (!rpc->call("rescue.preflight", minijson::Value::object(), res, err, 10000)) {
+                if (notifyUser) showToast("Safe Mode preflight failed: " + err, "danger");
+                return;
+            }
+            slint::invoke_from_event_loop([uiWeak, res, showToast, notifyUser]() {
+                if (auto opt = uiWeak.lock()) {
+                    auto &w = *opt;
+                    w->set_rescue_armed(res.get("rescue_armed").asBool(false));
+                    w->set_rescue_pending_count(res.get("pending_targets_count").asInt(0));
+                    w->set_rescue_bitlocker_on(res.get("bitlocker_protected").asBool(false));
+                    w->set_rescue_bitlocker_detail(slint::SharedString(res.get("bitlocker_detail").asString()));
+                    w->set_rescue_last_summary(slint::SharedString(res.get("last_rescue_summary").asString()));
+                }
+                if (notifyUser) {
+                    const bool bl = res.get("bitlocker_protected").asBool(false);
+                    const int cnt = res.get("pending_targets_count").asInt(0);
+                    showToast(bl ? ("BitLocker ON! Stubborn targets=" + std::to_string(cnt))
+                                 : ("Preflight OK (BitLocker OFF). Stubborn targets=" + std::to_string(cnt)),
+                              bl ? "warning" : "success");
+                }
+            });
+        }).detach();
+    };
+
+    ui->on_run_rescue_preflight([refreshRescuePreflight]() {
+        refreshRescuePreflight(true);
+    });
+    ui->on_arm_safe_mode_rescue([openAuthDialog, rpc, refreshRescuePreflight, showToast](bool ackBitLocker) {
+        openAuthDialog(
+                "challenge",
+                "safe_mode_rescue",
+                "Tier 3 安全模式一键清除安全验证",
+                "Tier 3 Safe Mode Rescue Authorization",
+                "即将武装一次性最小安全模式引导并重启电脑。进入安全模式后第一步会自动清除 safeboot 标志，绝不锁死系统。请输入下方 6 位图形验证码以确认：",
+                "Arm one-shot Safe Mode Minimal rescue and reboot. Step 0 clears safeboot before touching any file so you cannot get stuck in a boot loop.",
+                [rpc, refreshRescuePreflight, showToast, ackBitLocker](const std::string &ticket) {
+                    std::thread([rpc, refreshRescuePreflight, showToast, ackBitLocker, ticket]() {
+                        minijson::Value p = minijson::Value::object();
+                        p.set("auth_ticket", ticket);
+                        p.set("acknowledge_bitlocker", ackBitLocker);
+                        p.set("write_desktop_report", true);
+                        p.set("trigger_reboot", true);
+                        minijson::Value res;
+                        std::string err;
+                        if (rpc->call("rescue.armSafeMode", p, res, err, 12000)) {
+                            showToast("Tier 3 Safe Mode rescue armed — rebooting cleanly...", "success");
+                            refreshRescuePreflight(false);
+                        } else {
+                            showToast("Arm Safe Mode rescue failed: " + err, "danger");
+                        }
+                    }).detach();
+                },
+                nullptr);
+    });
+    ui->on_cancel_safe_mode_rescue([rpc, refreshRescuePreflight, showToast]() {
+        std::thread([rpc, refreshRescuePreflight, showToast]() {
+            minijson::Value res;
+            std::string err;
+            if (rpc->call("rescue.cancelArmed", minijson::Value::object(), res, err, 8000)) {
+                showToast("Cancelled Safe Mode rescue and cleared safeboot flag", "info");
+                refreshRescuePreflight(false);
+            } else {
+                showToast("Cancel failed: " + err, "danger");
+            }
+        }).detach();
     });
 
     // Scanner actions

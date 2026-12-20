@@ -11,6 +11,7 @@
 #include "core/remediation/cleaner.h"
 #include "core/remediation/pending_reboot_tracker.h"
 #include "core/remediation/quarantine.h"
+#include "core/remediation/safe_mode_rescue.h"
 #include "core/rules/rule_store.h"
 #include "core/scanner/scan_manager.h"
 #include "core/scanner/system_enumerator.h"
@@ -42,7 +43,7 @@ namespace zeropup {
 
 namespace {
 
-constexpr const char *kAppVersion = "1.1.7.3";
+constexpr const char *kAppVersion = "1.1.8";
 
 std::unordered_set<std::wstring> queryLoadedKernelDriverPathsLower()
 {
@@ -206,6 +207,19 @@ public:
         if (!std::filesystem::exists(m_popupUserRulesPath)) {
             writeFileUtf8Atomic(m_popupUserRulesPath,
                     "{\"schema\":\"zeropup_popup_user_state_v1\",\"payload\":{\"version\":1,\"user_rules\":[],\"disabled_builtin_ids\":[],\"allow_rules\":[]}}\n");
+        }
+
+        // v1.1.8 Tier 3 Safe Mode Automated Zero-Lockout Rescue
+        m_rescuePlanPath = (std::filesystem::path(m_dataDir) / L"rescue_plan.json").wstring();
+        m_rescueReportPath = (std::filesystem::path(m_dataDir) / L"last_rescue_report.json").wstring();
+        m_rescue.init(m_rescuePlanPath, m_rescueReportPath);
+        if (m_serviceMode && TamperAuth::isWindowsSafeMode() && m_rescue.isArmed()) {
+            RescueReport rep;
+            if (m_rescue.executeInSafeModeIfArmed(m_quarantine, m_rules.snapshot(), rep)) {
+                m_shutdownRequested.store(true);
+            }
+        } else {
+            m_rescue.reconcileNormalBootCleanup();
         }
 
         TrustedClientBaseline clientBaseline;
@@ -382,6 +396,9 @@ private:
         m_integrity.sealFile("tamper_auth.json", m_tamperAuthPath);
         m_integrity.sealFile("pending_reboots.json", m_rebootLedgerPath);
         m_integrity.sealFile("popup_user_rules.json", m_popupUserRulesPath);
+        if (std::filesystem::exists(m_rescuePlanPath)) {
+            m_integrity.sealFile("rescue_plan.json", m_rescuePlanPath);
+        }
     }
 
     void reconcilePostRebootOnStartup()
@@ -689,7 +706,9 @@ private:
                 || method == "allowlist.list"
                 || method == "engines.list"
                 || method == "remediation.listRebootLedger"
-                || method == "popup.getUserRules";
+                || method == "popup.getUserRules"
+                || method == "rescue.preflight"
+                || method == "rescue.getLastReport";
     }
 
     bool isPopupScopedRpcMethod(const std::string &method) const
@@ -784,6 +803,9 @@ private:
             res.set("pending_reboot_ledger_count", static_cast<int>(m_rebootTracker.pendingCount()));
             res.set("ring0_resistance_count", static_cast<int>(m_rebootTracker.ring0ResistanceCount()));
             res.set("last_reboot_reconcile_summary", m_rebootTracker.lastReconcileSummary());
+            res.set("in_safe_mode", TamperAuth::isWindowsSafeMode());
+            res.set("rescue_armed", m_rescue.isArmed());
+            res.set("last_rescue_summary", m_rescue.lastReport().summary);
             res.set("quarantine_count", static_cast<int>(m_quarantine.list().size()));
             res.set("allowlist_count", static_cast<int>(m_allowlist.list().size()));
             res.set("scan_progress", progressToJson(m_scanner.progress()));
@@ -1600,6 +1622,102 @@ private:
             return res;
         }
 
+        // v1.1.8 Tier 3 Safe Mode Automated Zero-Lockout Rescue RPCs
+        if (method == "rescue.preflight") {
+            auto pf = m_rescue.runPreflight(m_rebootTracker, m_rules.snapshot());
+            minijson::Value res = minijson::Value::object();
+            res.set("is_elevated", pf.isElevated);
+            res.set("bcdedit_available", pf.bcdeditAvailable);
+            res.set("already_in_safe_mode", pf.alreadyInSafeMode);
+            res.set("bitlocker_protected", pf.bitlockerProtected);
+            res.set("bitlocker_check_uncertain", pf.bitlockerCheckUncertain);
+            res.set("bitlocker_detail", pf.bitlockerStatusDetail);
+            res.set("pending_targets_count", static_cast<int>(pf.pendingTargetsCount));
+            res.set("can_arm_without_ack", pf.canArmWithoutAck);
+            res.set("blocking_reason", pf.blockingReason);
+            res.set("rescue_armed", m_rescue.isArmed());
+            res.set("last_rescue_summary", m_rescue.lastReport().summary);
+
+            minijson::Value obsArr = minijson::Value::array();
+            for (const auto &o : pf.activeRing0Obstacles) obsArr.push(o);
+            res.set("active_ring0_obstacles", std::move(obsArr));
+
+            minijson::Value rogueArr = minijson::Value::array();
+            for (const auto &r : pf.rogueSafeBootEntries) rogueArr.push(r);
+            res.set("rogue_safeboot_entries", std::move(rogueArr));
+            return res;
+        }
+
+        if (method == "rescue.getLastReport") {
+            auto rep = m_rescue.lastReport();
+            minijson::Value res = minijson::Value::object();
+            res.set("executed_at", rep.executedAt);
+            res.set("safe_mode_cleared_first", rep.safeModeClearedFirst);
+            res.set("bcd_delete_verified", rep.bcdDeleteVerified);
+            res.set("succeeded_count", rep.succeededCount);
+            res.set("failed_count", rep.failedCount);
+            res.set("summary", rep.summary);
+            minijson::Value itemsArr = minijson::Value::array();
+            for (const auto &it : rep.items) {
+                minijson::Value o = minijson::Value::object();
+                o.set("display_name", it.displayName);
+                o.set("rule_id", it.ruleId);
+                o.set("service_name", wideToUtf8(it.serviceName));
+                o.set("file_path", wideToUtf8(it.filePath));
+                o.set("success", it.success);
+                o.set("quarantine_id", it.quarantineId);
+                o.set("detail", it.detail);
+                itemsArr.push(std::move(o));
+            }
+            res.set("items", std::move(itemsArr));
+            return res;
+        }
+
+        if (method == "rescue.armSafeMode") {
+            if (!verifyChallengeTicketOrReject(params, "safe_mode_rescue", method, caller, errCode, errMsg)) {
+                return minijson::Value::object();
+            }
+            const bool ackBitLocker = params.get("acknowledge_bitlocker").asBool(false);
+            const bool writeDesk = params.get("write_desktop_report").asBool(true);
+            const bool triggerReboot = params.get("trigger_reboot").asBool(true);
+
+            auto targets = SafeModeRescueManager::buildTargetsFromTracker(m_rebootTracker);
+            std::string armErr;
+            bool ok = false;
+            {
+                std::lock_guard<std::mutex> iLock(m_integrityOpMutex);
+                ok = m_rescue.armRescue(targets, m_rebootTracker, m_rules.snapshot(),
+                        ackBitLocker, writeDesk, triggerReboot, armErr);
+                if (ok && std::filesystem::exists(m_rescuePlanPath)) {
+                    m_integrity.sealFile("rescue_plan.json", m_rescuePlanPath);
+                }
+            }
+            if (!ok) {
+                errCode = -32012;
+                errMsg = armErr;
+                return minijson::Value::object();
+            }
+            minijson::Value res = minijson::Value::object();
+            res.set("ok", true);
+            res.set("targets_count", static_cast<int>(targets.size()));
+            return res;
+        }
+
+        if (method == "rescue.cancelArmed") {
+            std::string cErr;
+            {
+                std::lock_guard<std::mutex> iLock(m_integrityOpMutex);
+                m_rescue.cancelArmedRescue(cErr);
+                if (std::filesystem::exists(m_rescuePlanPath)) {
+                    m_integrity.sealFile("rescue_plan.json", m_rescuePlanPath);
+                }
+            }
+            minijson::Value res = minijson::Value::object();
+            res.set("ok", true);
+            res.set("warning", cErr);
+            return res;
+        }
+
         errCode = -32601;
         errMsg = "Unknown RPC method: " + method;
         return minijson::Value::object();
@@ -1617,6 +1735,8 @@ private:
     std::wstring m_tamperAuthPath;
     std::wstring m_rebootLedgerPath;
     std::wstring m_popupUserRulesPath;
+    std::wstring m_rescuePlanPath;
+    std::wstring m_rescueReportPath;
 
     RuleStore m_rules;
     Allowlist m_allowlist;
@@ -1625,6 +1745,7 @@ private:
     ScanManager m_scanner;
     Cleaner m_cleaner;
     PendingRebootTracker m_rebootTracker;
+    SafeModeRescueManager m_rescue;
     IntegrityGuard m_integrity;
     TamperAuth m_tamperAuth;
     FsMonitor m_fsMonitor;
@@ -2174,6 +2295,140 @@ int runInteractiveUninstallService()
     return 0;
 }
 
+int runRescuePreflightCli()
+{
+    minijson::Value res;
+    std::string err;
+    if (isServiceRunning() && callGuardPipeOnce("rescue.preflight", minijson::Value::object(), res, err)) {
+        std::cout << "==========================================================\n"
+                  << "  ZeroPUP Tier 3 Safe Mode Preflight [via ZeroPUPGuardSvc]\n"
+                  << "==========================================================\n"
+                  << "  Already in Safe Mode : " << (res.get("already_in_safe_mode").asBool(false) ? "Yes" : "No") << "\n"
+                  << "  bcdedit.exe Ready    : " << (res.get("bcdedit_available").asBool(false) ? "Yes" : "No") << "\n"
+                  << "  BitLocker Protected  : " << (res.get("bitlocker_protected").asBool(false) ? "YES (BLOCKED unless acknowledged!)" : "No") << "\n"
+                  << "  BitLocker Detail     : " << res.get("bitlocker_detail").asString() << "\n"
+                  << "  Stubborn Targets     : " << res.get("pending_targets_count").asInt(0) << "\n"
+                  << "  Rescue Armed         : " << (res.get("rescue_armed").asBool(false) ? "YES" : "No") << "\n";
+        const auto &obs = res.get("active_ring0_obstacles").asArray();
+        if (!obs.empty()) {
+            std::cout << "  Active Ring-0 Obstacles:\n";
+            for (const auto &o : obs) std::cout << "    - " << o.asString() << "\n";
+        }
+        const auto &rog = res.get("rogue_safeboot_entries").asArray();
+        if (!rog.empty()) {
+            std::cout << "  Rogue SafeBoot\\Minimal Entries:\n";
+            for (const auto &r : rog) std::cout << "    - " << r.asString() << "\n";
+        }
+        if (!res.get("blocking_reason").asString().empty()) {
+            std::cout << "  Preflight Notice     : " << res.get("blocking_reason").asString() << "\n";
+        }
+        if (!res.get("last_rescue_summary").asString().empty()) {
+            std::cout << "  Last Rescue Report   : " << res.get("last_rescue_summary").asString() << "\n";
+        }
+        std::cout << "==========================================================\n";
+        return 0;
+    }
+
+    // Standalone local preflight fallback (read-only)
+    RuleStore rules;
+    std::string rerr;
+    rules.loadFromDirectory(getRulesDir(), rerr);
+    PendingRebootTracker tracker;
+    tracker.load((std::filesystem::path(getDataDir()) / L"pending_reboots.json").wstring());
+    SafeModeRescueManager mgr;
+    mgr.init((std::filesystem::path(getDataDir()) / L"rescue_plan.json").wstring(),
+             (std::filesystem::path(getDataDir()) / L"last_rescue_report.json").wstring());
+    auto pf = mgr.runPreflight(tracker, rules.snapshot());
+    std::cout << "==========================================================\n"
+              << "  ZeroPUP Tier 3 Safe Mode Preflight [Local Read-Only]\n"
+              << "==========================================================\n"
+              << "  Elevated (Admin)     : " << (pf.isElevated ? "Yes" : "No") << "\n"
+              << "  Already in Safe Mode : " << (pf.alreadyInSafeMode ? "Yes" : "No") << "\n"
+              << "  bcdedit.exe Ready    : " << (pf.bcdeditAvailable ? "Yes" : "No") << "\n"
+              << "  BitLocker Protected  : " << (pf.bitlockerProtected ? "YES (BLOCKED unless acknowledged!)" : "No") << "\n"
+              << "  BitLocker Detail     : " << pf.bitlockerStatusDetail << "\n"
+              << "  Stubborn Targets     : " << pf.pendingTargetsCount << "\n"
+              << "  Active Ring-0 Count  : " << pf.activeRing0Obstacles.size() << "\n"
+              << "  Rogue SafeBoot Count : " << pf.rogueSafeBootEntries.size() << "\n";
+    if (!pf.blockingReason.empty()) {
+        std::cout << "  Preflight Notice     : " << pf.blockingReason << "\n";
+    }
+    std::cout << "==========================================================\n";
+    return 0;
+}
+
+int runInteractiveArmRescue(bool ackBitLocker, bool triggerReboot)
+{
+    if (!isServiceRunning()) {
+        std::cerr << "ZeroPUPGuardSvc must be running to arm Tier 3 Safe Mode Rescue.\n";
+        return 1;
+    }
+
+    minijson::Value pf;
+    std::string err;
+    if (!callGuardPipeOnce("rescue.preflight", minijson::Value::object(), pf, err)) {
+        std::cerr << "Preflight failed: " << err << "\n";
+        return 1;
+    }
+    if (pf.get("pending_targets_count").asInt(0) == 0) {
+        std::cout << "No pending or survived-reboot stubborn PUP targets found. Nothing to arm.\n";
+        return 0;
+    }
+    if (pf.get("bitlocker_protected").asBool(false) && !ackBitLocker) {
+        std::cerr << "BLOCKED: BitLocker is ON on the system drive!\n"
+                  << "Entering Safe Mode may prompt for your 48-digit BitLocker recovery key.\n"
+                  << "Suspend BitLocker first or confirm backup and re-run with --ack-bitlocker.\n";
+        return 2;
+    }
+
+    std::string ticket, authErr;
+    if (!runWin32ChallengeDialog(
+            "safe_mode_rescue",
+            L"ZeroPUP Tier 3 — 安全模式一键清除安全验证",
+            L"即将配置一次性的最小安全模式引导以彻底清除顽固内核流氓驱动。\n"
+            L"进入安全模式后第一步将自动删除 safeboot 引导标志（零锁死保证），清除完毕后自动重启回正常桌面。\n"
+            L"请输入下方 6 位动态验证码以授权本次操作：",
+            callGuardPipeOnce, ticket, authErr)) {
+        std::cerr << "Verification aborted: " << authErr << "\n";
+        return 1;
+    }
+
+    minijson::Value params = minijson::Value::object();
+    params.set("auth_ticket", ticket);
+    params.set("acknowledge_bitlocker", ackBitLocker);
+    params.set("write_desktop_report", true);
+    params.set("trigger_reboot", triggerReboot);
+    minijson::Value res;
+    if (!callGuardPipeOnce("rescue.armSafeMode", params, res, err)) {
+        std::cerr << "Failed to arm Safe Mode rescue: " << err << "\n";
+        return 1;
+    }
+    std::cout << "Tier 3 Safe Mode Rescue ARMED cleanly for "
+              << res.get("targets_count").asInt(0) << " stubborn target(s).\n";
+    return 0;
+}
+
+int runRescueCancelCli()
+{
+    if (isServiceRunning()) {
+        minijson::Value res;
+        std::string err;
+        if (callGuardPipeOnce("rescue.cancelArmed", minijson::Value::object(), res, err)) {
+            std::cout << "Cancelled armed Tier 3 Safe Mode rescue cleanly.\n";
+            return 0;
+        }
+        std::cerr << "Cancel rescue failed: " << err << "\n";
+        return 1;
+    }
+    SafeModeRescueManager mgr;
+    mgr.init((std::filesystem::path(getDataDir()) / L"rescue_plan.json").wstring(),
+             (std::filesystem::path(getDataDir()) / L"last_rescue_report.json").wstring());
+    std::string err;
+    mgr.cancelArmedRescue(err);
+    std::cout << "Cleared local Safe Mode rescue state.\n";
+    return 0;
+}
+
 std::atomic<bool> g_debugStop { false };
 BOOL WINAPI consoleCtrlHandler(DWORD ctrlType)
 {
@@ -2211,6 +2466,11 @@ int wmain(int argc, wchar_t *argv[])
     bool disableSelfDef = false;
     bool checkSelfDef = false;
     bool safeModeReset = false;
+    bool cliRescuePreflight = false;
+    bool cliInteractiveArmRescue = false;
+    bool cliRescueCancel = false;
+    bool cliAckBitLocker = false;
+    bool cliNoReboot = false;
     std::string cliTicket;
     std::string cliRestoreId;
     std::vector<std::wstring> cliScanPaths;
@@ -2243,6 +2503,11 @@ int wmain(int argc, wchar_t *argv[])
         else if (arg == L"--disable-self-defense") disableSelfDef = true;
         else if (arg == L"--check-self-defense") checkSelfDef = true;
         else if (arg == L"--safe-mode-reset") safeModeReset = true;
+        else if (arg == L"--rescue-preflight") cliRescuePreflight = true;
+        else if (arg == L"--interactive-arm-rescue") cliInteractiveArmRescue = true;
+        else if (arg == L"--rescue-cancel") cliRescueCancel = true;
+        else if (arg == L"--ack-bitlocker") cliAckBitLocker = true;
+        else if (arg == L"--no-reboot") cliNoReboot = true;
         else if (arg == L"--ticket" && i + 1 < argc) {
             cliTicket = zeropup::wideToUtf8(argv[++i]);
         }
@@ -2277,6 +2542,15 @@ int wmain(int argc, wchar_t *argv[])
     }
     if (interactiveUninstallSvc) {
         return zeropup::runInteractiveUninstallService();
+    }
+    if (cliRescuePreflight) {
+        return zeropup::runRescuePreflightCli();
+    }
+    if (cliInteractiveArmRescue) {
+        return zeropup::runInteractiveArmRescue(cliAckBitLocker, !cliNoReboot);
+    }
+    if (cliRescueCancel) {
+        return zeropup::runRescueCancelCli();
     }
 
     std::string err;

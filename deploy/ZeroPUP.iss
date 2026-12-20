@@ -2,7 +2,7 @@
 ; Installer-only architecture: installs to Program Files\ZeroPUP + LocalSystem ZeroPUPGuardSvc + ProgramData\ZeroPUP
 
 #ifndef APP_VERSION
-  #define APP_VERSION "1.1.7.3"
+  #define APP_VERSION "1.1.8"
 #endif
 
 #ifndef BUILD_DIR

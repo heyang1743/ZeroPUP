@@ -7,7 +7,7 @@ export component SettingsPage inherits Rectangle {
     in property <bool> connected: false;
     in property <bool> service-installed: false;
     in property <bool> service-running: false;
-    in property <string> app-version: "1.1.6.1";
+    in property <string> app-version: "1.1.8";
     in property <string> data-dir: "";
     in property <string> rules-dir: "";
     in property <string> rules-updated-at: "";
@@ -35,12 +35,23 @@ export component SettingsPage inherits Rectangle {
     // v1.1.5 Zero-Trust Tamper PIN state
     in property <bool> pin-configured: false;
 
+    // v1.1.8 Tier 3 Safe Mode Zero-Lockout Rescue state
+    in property <bool> rescue-armed: false;
+    in property <int> rescue-pending-count: 0;
+    in property <bool> rescue-bitlocker-on: false;
+    in-out property <bool> rescue-bitlocker-ack: false;
+    in property <string> rescue-bitlocker-detail: "";
+    in property <string> rescue-last-summary: "";
+
     callback reload-rules();
     callback open-rules-folder();
     callback open-data-folder();
     callback open-core-isolation();
     callback open-default-apps();
     callback open-pin-manager();
+    callback run-rescue-preflight();
+    callback arm-safe-mode-rescue(bool);
+    callback cancel-safe-mode-rescue();
     callback toggle-engine(string, bool);
     callback toggle-self-defense(bool);
     callback refresh-tamper-events();
@@ -342,6 +353,112 @@ export component SettingsPage inherits Rectangle {
                             fg: root.lsa-run-as-ppl-enabled ? Theme.success : Theme.text-muted;
                             bg: root.lsa-run-as-ppl-enabled ? Theme.success-soft : Theme.bg-elevated;
                         }
+                    }
+                }
+            }
+
+            // v1.1.8 Tier 3 Safe Mode Zero-Lockout Rescue Card
+            Card {
+                border-color: root.rescue-armed ? Theme.warning : (root.rescue-bitlocker-on ? Theme.warning : Theme.accent);
+
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        spacing: 12px;
+                        VerticalLayout {
+                            spacing: 3px;
+                            horizontal-stretch: 1;
+                            Text {
+                                text: I18n.zh ? "Tier 3 安全模式防锁死一键清除（专破顽固 Ring-0 流氓驱动）"
+                                              : "Tier 3 Safe Mode Zero-Lockout Rescue (Stubborn Ring-0 Drivers)";
+                                color: Theme.text-primary;
+                                font-size: Theme.text-h2;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: I18n.zh
+                                    ? "当顽固内核驱动在正常模式下抵抗 Tier 2 重启删时，可配置一次性最小安全模式引导：ZeroPUPGuardSvc 在登录界面前第一步自动删除 safeboot 标志（零死循环保证），清除离线流氓驱动后自动重启回正常桌面。"
+                                    : "When stubborn Ring-0 drivers resist Tier 2 cleanup, arm a one-shot Safe Mode Minimal rescue: Step 0 clears the safeboot flag before touching any file, wipes offline rootkits, writes a desktop report, and reboots back to normal Windows.";
+                                color: Theme.text-secondary;
+                                font-size: Theme.text-caption;
+                                wrap: word-wrap;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            SoftButton {
+                                compact: true;
+                                enabled: root.connected;
+                                text: I18n.zh ? "安全预检" : "Preflight";
+                                clicked => { root.run-rescue-preflight(); }
+                            }
+                            if root.rescue-armed : SoftButton {
+                                compact: true;
+                                enabled: root.connected;
+                                text: I18n.zh ? "取消武装" : "Cancel Armed";
+                                clicked => { root.cancel-safe-mode-rescue(); }
+                            }
+                            if !root.rescue-armed : SoftButton {
+                                compact: true;
+                                primary: true;
+                                enabled: root.connected && root.rescue-pending-count > 0
+                                         && (!root.rescue-bitlocker-on || root.rescue-bitlocker-ack);
+                                text: I18n.zh ? "安全模式强清" : "Arm Safe Mode";
+                                clicked => { root.arm-safe-mode-rescue(root.rescue-bitlocker-ack); }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        PillBadge {
+                            text: (I18n.zh ? "待清除顽固项: " : "Stubborn Targets: ") + root.rescue-pending-count;
+                            fg: root.rescue-pending-count > 0 ? Theme.warning : Theme.success;
+                            bg: root.rescue-pending-count > 0 ? Theme.warning-soft : Theme.success-soft;
+                        }
+                        PillBadge {
+                            text: root.rescue-bitlocker-on
+                                ? (I18n.zh ? "BitLocker: 已开启（需确认恢复密钥）" : "BitLocker: ON (Ack Required)")
+                                : (I18n.zh ? "BitLocker: 未开启 / 安全" : "BitLocker: OFF / Safe");
+                            fg: root.rescue-bitlocker-on ? Theme.warning : Theme.success;
+                            bg: root.rescue-bitlocker-on ? Theme.warning-soft : Theme.success-soft;
+                        }
+                        PillBadge {
+                            text: root.rescue-armed
+                                ? (I18n.zh ? "引导状态: 已武装等待重启" : "State: ARMED")
+                                : (I18n.zh ? "引导状态: 正常未武装" : "State: Idle");
+                            fg: root.rescue-armed ? Theme.warning : Theme.text-muted;
+                            bg: root.rescue-armed ? Theme.warning-soft : Theme.bg-elevated;
+                        }
+                    }
+
+                    if root.rescue-bitlocker-on : HorizontalLayout {
+                        spacing: 10px;
+                        alignment: start;
+                        ToggleSwitch {
+                            checked: root.rescue-bitlocker-ack;
+                            toggled(v) => { root.rescue-bitlocker-ack = v; }
+                        }
+                        Text {
+                            text: I18n.zh
+                                ? "我已确认系统盘开启了 BitLocker，且已备份 48 位恢复密钥（或已暂停 BitLocker）"
+                                : "I confirm I have backed up my 48-digit BitLocker recovery key (or suspended BitLocker)";
+                            color: Theme.warning;
+                            font-size: Theme.text-caption;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    if root.rescue-last-summary != "" : Text {
+                        text: (I18n.zh ? "最近安全模式战报: " : "Last Safe Mode Report: ") + root.rescue-last-summary;
+                        color: Theme.text-muted;
+                        font-family: Theme.font-mono;
+                        font-size: Theme.text-micro;
+                        wrap: word-wrap;
                     }
                 }
             }

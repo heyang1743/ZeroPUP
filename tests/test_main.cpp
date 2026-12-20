@@ -17,6 +17,7 @@
 #include "core/remediation/cleaner.h"
 #include "core/remediation/pending_reboot_tracker.h"
 #include "core/remediation/quarantine.h"
+#include "core/remediation/safe_mode_rescue.h"
 #include "core/rules/rule_store.h"
 #include "core/scanner/scan_manager.h"
 #include "core/scanner/system_enumerator.h"
@@ -2712,6 +2713,239 @@ void testV1173PopupBlockerAndAntiTamper()
     std::filesystem::remove_all(tmpDir, ec);
 }
 
+void testV118Tier3SafeModeZeroLockout()
+{
+    std::cout << "\n[Test] v1.1.8 Tier 3 Safe Mode Automated Zero-Lockout Rescue (Pure Sandbox, No Live BCD)\n";
+
+    // 1. BitLocker manage-bde output parsing (English + Chinese + fail-safe encrypted volume)
+    {
+        bool prot = false;
+        std::string detail;
+        SafeModeRescueManager::parseManageBdeOutput(
+                "Volume C:\n  Conversion Status: Fully Encrypted\n  Protection Status: Protection On\n",
+                prot, detail);
+        expect(prot, "Parsed English BitLocker Protection On cleanly");
+
+        SafeModeRescueManager::parseManageBdeOutput(
+                "卷 C:\n  保护状态: 保护已启用\n",
+                prot, detail);
+        expect(prot, "Parsed Chinese BitLocker 保护已启用 cleanly");
+
+        SafeModeRescueManager::parseManageBdeOutput(
+                "Volume C:\n  Conversion Status: Fully Decrypted\n  Protection Status: Protection Off\n",
+                prot, detail);
+        expect(!prot, "Parsed BitLocker Protection Off cleanly");
+
+        SafeModeRescueManager::parseManageBdeOutput(
+                "Volume C:\n  Encryption Method: XTS-AES 128\n  Unknown Localized Label\n",
+                prot, detail);
+        expect(prot, "Fail-safe treated encrypted XTS-AES volume without confirmed OFF as protected");
+    }
+
+    std::error_code ec;
+    const std::filesystem::path tmpDir = std::filesystem::temp_directory_path()
+            / (L"zeropup_v118_test_" + std::to_wstring(GetTickCount64()));
+    const std::filesystem::path vaultDir = tmpDir / L"Quarantine";
+    const std::filesystem::path deskDir = tmpDir / L"Desktop";
+    std::filesystem::create_directories(vaultDir, ec);
+    std::filesystem::create_directories(deskDir, ec);
+
+    RuleStore rules;
+    std::string rerr;
+    rules.loadFromDirectory(ZEROPUP_SOURCE_RULES_DIR, rerr);
+    const auto snap = rules.snapshot();
+
+    const std::wstring sbBase = L"Software\\ZeroPUPTestSandbox_v118_" + std::to_wstring(GetTickCount64());
+    const std::wstring sbSafeBoot = sbBase + L"\\SafeBootMinimal";
+    const std::wstring sbServices = sbBase + L"\\Services";
+
+    // Seed a rogue PUP driver key in sandbox SafeBoot\Minimal AND Services, plus a stubborn dummy file
+    const std::filesystem::path dummyDriver = tmpDir / L"udwnapi_test.sys";
+    {
+        std::ofstream ofs(dummyDriver, std::ios::binary);
+        ofs << "MZ_DUMMY_ROOTKIT_PAYLOAD_FOR_SAFE_MODE_TEST";
+    }
+    SetFileAttributesW(dummyDriver.c_str(), FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN);
+
+    {
+        HKEY h = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, (sbSafeBoot + L"\\udwnapi").c_str(), 0, nullptr, 0,
+                    KEY_SET_VALUE, nullptr, &h, nullptr) == ERROR_SUCCESS && h) {
+            RegCloseKey(h);
+        }
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, (sbServices + L"\\udwnapi").c_str(), 0, nullptr, 0,
+                    KEY_SET_VALUE, nullptr, &h, nullptr) == ERROR_SUCCESS && h) {
+            RegCloseKey(h);
+        }
+    }
+
+    PendingRebootTracker tracker;
+    tracker.load((tmpDir / L"pending_reboots.json").wstring());
+    DetectionHit survHit;
+    survHit.id = "hit-udwnapi";
+    survHit.displayName = "udwnapi";
+    survHit.ruleId = "PUP.Driver.LafaRootkit";
+    survHit.filePath = dummyDriver.wstring();
+    survHit.location = L"udwnapi";
+    survHit.targetKind = TargetKind::KernelDriver;
+    tracker.recordPending(survHit, true, "Active Ring-0 stripped boot queue", 100);
+
+    bool mockBitLockerOn = true;
+    bool mockSafeBootSet = false;
+    int rebootCalls = 0;
+    std::vector<std::string> eventTimeline;
+
+    SafeModeRescueHooks hooks;
+    hooks.safeBootRoot = HKEY_CURRENT_USER;
+    hooks.safeBootMinimalSubkey = sbSafeBoot;
+    hooks.servicesRoot = HKEY_CURRENT_USER;
+    hooks.servicesSubkey = sbServices;
+    hooks.desktopReportDirOverride = deskDir.wstring();
+    hooks.skipLiveRing0ProbeForTest = true;
+    hooks.processRunner = [&](const std::wstring &exe, const std::wstring &args) -> ProcessRunResult {
+        ProcessRunResult r;
+        r.launched = true;
+        r.exitCode = 0;
+        const std::string exeLow = toLowerAscii(wideToUtf8(exe));
+        const std::string argsLow = toLowerAscii(wideToUtf8(args));
+        if (exeLow.find("manage-bde") != std::string::npos) {
+            r.output = mockBitLockerOn
+                    ? "Volume C:\n  Protection Status: Protection On\n"
+                    : "Volume C:\n  Protection Status: Protection Off\n";
+            return r;
+        }
+        if (exeLow.find("bcdedit") != std::string::npos) {
+            if (argsLow.find("/set {current} safeboot minimal") != std::string::npos) {
+                mockSafeBootSet = true;
+                eventTimeline.push_back("bcd_set_safeboot");
+                r.output = "The operation completed successfully.";
+            } else if (argsLow.find("/deletevalue {current} safeboot") != std::string::npos) {
+                // Verify target file STILL exists at the exact moment Step 0 deletes safeboot!
+                if (std::filesystem::exists(dummyDriver)) {
+                    eventTimeline.push_back("step0_bcd_delete_BEFORE_file_delete");
+                } else {
+                    eventTimeline.push_back("ERROR_file_deleted_before_step0");
+                }
+                mockSafeBootSet = false;
+                r.output = "The operation completed successfully.";
+            } else if (argsLow.find("/enum") != std::string::npos) {
+                r.output = mockSafeBootSet
+                        ? "identifier {current}\nsafeboot Minimal\n"
+                        : "identifier {current}\ndescription Windows\n";
+            }
+        }
+        return r;
+    };
+    hooks.rebootTrigger = [&](const std::wstring &, std::string &) -> bool {
+        ++rebootCalls;
+        eventTimeline.push_back("reboot_triggered");
+        return true;
+    };
+
+    const std::wstring planPath = (tmpDir / L"rescue_plan.json").wstring();
+    const std::wstring reportPath = (tmpDir / L"last_rescue_report.json").wstring();
+
+    SafeModeRescueManager mgr;
+    mgr.init(planPath, reportPath, hooks);
+
+    // 2. Preflight detects BitLocker ON + rogue SafeBoot\Minimal\udwnapi + Ring-0 obstacle
+    auto pf = mgr.runPreflight(tracker, snap);
+    expect(pf.bcdeditAvailable && pf.bitlockerProtected && !pf.canArmWithoutAck,
+            "Preflight detected BitLocker ON and blocked unacknowledged arming");
+    expect(pf.rogueSafeBootEntries.size() == 1 && pf.rogueSafeBootEntries[0] == "udwnapi",
+            "Preflight detected rogue PUP entry lurking in SafeBoot\\Minimal");
+
+    auto targets = SafeModeRescueManager::buildTargetsFromTracker(tracker);
+    // Also inject a forbidden OS target to ensure Safe Mode secondary guardrail refuses it!
+    RescueTargetItem badOs;
+    badOs.id = "bad-os";
+    badOs.displayName = "ntoskrnl.exe";
+    badOs.filePath = L"C:\\Windows\\System32\\ntoskrnl.exe";
+    badOs.serviceName = L"EventLog";
+    targets.push_back(badOs);
+
+    // 3. BitLocker hard-block test (acknowledgeBitLocker=false MUST refuse & never call bcdedit /set)
+    std::string armErr;
+    expect(!mgr.armRescue(targets, tracker, snap, /*ackBitLocker=*/false, true, true, armErr)
+            && !mockSafeBootSet && rebootCalls == 0,
+            "BitLocker Zero-Lockout guard refused arming without explicit user acknowledgement");
+
+    // 4. Arm with acknowledgeBitLocker=true -> strips rogue udwnapi from SafeBoot, registers ZeroPUPGuardSvc, sets safeboot
+    expect(mgr.armRescue(targets, tracker, snap, /*ackBitLocker=*/true, true, true, armErr)
+            && mockSafeBootSet && rebootCalls == 1 && mgr.isArmed(),
+            "Armed Tier 3 Safe Mode rescue cleanly after BitLocker acknowledgement");
+    expect(mgr.currentPlan().targets.size() == 1,
+            "OS safety guardrail filtered out forbidden ntoskrnl.exe/EventLog target during arming");
+
+    {
+        HKEY hTest = nullptr;
+        const bool rogueStillThere = (RegOpenKeyExW(HKEY_CURRENT_USER, (sbSafeBoot + L"\\udwnapi").c_str(),
+                0, KEY_READ, &hTest) == ERROR_SUCCESS);
+        if (hTest) RegCloseKey(hTest);
+        expect(!rogueStillThere, "Stripped rogue udwnapi subkey from SafeBoot\\Minimal prior to reboot");
+
+        const bool guardInSafeBoot = (RegOpenKeyExW(HKEY_CURRENT_USER, (sbSafeBoot + L"\\ZeroPUPGuardSvc").c_str(),
+                0, KEY_READ, &hTest) == ERROR_SUCCESS);
+        if (hTest) RegCloseKey(hTest);
+        expect(guardInSafeBoot, "Registered temporary SafeBoot\\Minimal\\ZeroPUPGuardSvc for pre-logon run");
+    }
+
+    // 5. Simulate booting into Safe Mode (reload plan from disk with forceSafeModeForTest=true)
+    QuarantineVault qv;
+    qv.init(vaultDir.wstring());
+
+    SafeModeRescueHooks safeHooks = hooks;
+    safeHooks.forceSafeModeForTest = true;
+    SafeModeRescueManager safeMgr;
+    safeMgr.init(planPath, reportPath, safeHooks);
+
+    RescueReport rep;
+    expect(safeMgr.executeInSafeModeIfArmed(qv, snap, rep),
+            "Executed armed Tier 3 rescue plan inside simulated Safe Mode");
+    expect(rep.safeModeClearedFirst && rep.bcdDeleteVerified && !mockSafeBootSet,
+            "Step 0 cleared and verified bcdedit safeboot flag BEFORE cleanup");
+    expect(std::find(eventTimeline.begin(), eventTimeline.end(), "step0_bcd_delete_BEFORE_file_delete")
+                != eventTimeline.end(),
+            "Confirmed Step 0 bcdedit /deletevalue strictly preceded target file deletion");
+    expect(!std::filesystem::exists(dummyDriver),
+            "Read-only hidden stubborn driver file removed cleanly in Safe Mode");
+    expect(rep.succeededCount == 1 && rep.failedCount == 0 && !qv.list().empty(),
+            "Backed up stubborn file to Quarantine .zpq and recorded 1/1 success");
+    expect(std::filesystem::exists(deskDir / L"ZeroPUP_SafeMode_Rescue_Report.txt"),
+            "Generated readable Safe Mode desktop battle report");
+    expect(rebootCalls == 2, "Triggered automatic reboot back to normal Windows desktop");
+
+    {
+        HKEY hTest = nullptr;
+        const bool guardKeyLeft = (RegOpenKeyExW(HKEY_CURRENT_USER, (sbSafeBoot + L"\\ZeroPUPGuardSvc").c_str(),
+                0, KEY_READ, &hTest) == ERROR_SUCCESS);
+        if (hTest) RegCloseKey(hTest);
+        expect(!guardKeyLeft, "Temporary SafeBoot\\Minimal\\ZeroPUPGuardSvc removed in Step 0");
+
+        const bool svcKeyLeft = (RegOpenKeyExW(HKEY_CURRENT_USER, (sbServices + L"\\udwnapi").c_str(),
+                0, KEY_READ, &hTest) == ERROR_SUCCESS);
+        if (hTest) RegCloseKey(hTest);
+        expect(!svcKeyLeft, "Stubborn udwnapi service key deleted in Safe Mode");
+    }
+
+    // 6. Boot-loop prevention: re-invoking executeInSafeModeIfArmed MUST be a no-op!
+    RescueReport rep2;
+    expect(!safeMgr.executeInSafeModeIfArmed(qv, snap, rep2) && rebootCalls == 2,
+            "Boot-loop prevention blocked duplicate execution (max attempts=1)");
+
+    // 7. Cancel armed rescue test
+    mockBitLockerOn = false;
+    std::ofstream(dummyDriver, std::ios::binary) << "MZ_RETRY";
+    expect(mgr.armRescue({ targets[0] }, tracker, snap, false, false, false, armErr) && mockSafeBootSet,
+            "Armed rescue without reboot when BitLocker is OFF");
+    std::string cErr;
+    expect(mgr.cancelArmedRescue(cErr) && !mockSafeBootSet && !mgr.isArmed(),
+            "cancelArmedRescue cleanly deleted safeboot flag and disarmed plan");
+
+    RegDeleteTreeW(HKEY_CURRENT_USER, sbBase.c_str());
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
 } // namespace
 
 int main()
@@ -2742,6 +2976,7 @@ int main()
     testV1171SynapticsKantuHeheshieldAndBadDigest();
     testV1172Win7CompatAndCliHelpers();
     testV1173PopupBlockerAndAntiTamper();
+    testV118Tier3SafeModeZeroLockout();
 
     if (g_failures == 0) {
         std::cout << "\nALL ZEROPUP TESTS PASSED!\n";
